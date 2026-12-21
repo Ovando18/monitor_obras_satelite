@@ -14,3 +14,4 @@ dask[array]>=2024.1
 geopy>=2.4
 scipy>=1.11
 shapely>=2.0
+requests>=2.28

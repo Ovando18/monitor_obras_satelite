@@ -18,6 +18,7 @@ import streamlit as st
 from streamlit_folium import st_folium
 
 import analise_obras as ao
+import cadastro as cd
 import deteccao as dt
 
 MODO_BAIRROS = "Bairros (com raio)"
@@ -116,7 +117,8 @@ def executar(areas: list[tuple], data_inicio: str, data_fim: str, processos: int
                 periodo=f"{data_inicio} a {data_fim}", inicio=data_inicio, fim=data_fim)
 
 
-def tabela(alvos: list[dict]) -> pd.DataFrame:
+def tabela(alvos: list[dict], cadastro: dict | None = None) -> pd.DataFrame:
+    cadastro = cadastro or {}
     return pd.DataFrame([{
         "Nº": a["id"],
         "Força": a["forca"],
@@ -131,7 +133,43 @@ def tabela(alvos: list[dict]) -> pd.DataFrame:
         "Latitude": round(a["lat"], 6),
         "Longitude": round(a["lon"], 6),
         "Google Maps": link_google(a),
+        "Cadastro (SISGRAN)": cadastro[a.get("id")]["indicio"] if a.get("id") in cadastro else "não consultado",
+        "Inscrições": cadastro[a.get("id")]["inscricoes"] if a.get("id") in cadastro else "",
+        "Endereço oficial": (cadastro[a.get("id")]["endereco"] or "") if a.get("id") in cadastro else "",
     } for a in alvos])
+
+
+@st.cache_data(ttl=7 * 24 * 3600, show_spinner=False, max_entries=2000)
+def cadastro_dos_pontos(pontos: tuple, area_m2: float) -> list[dict]:
+    """Lotes do cadastro municipal sob os pontos do alvo (cache de 7 dias)."""
+    return ao.com_tentativas(lambda: cd.lotes_do_alvo(list(pontos), area_m2))
+
+
+def consultar_cadastro(a: dict) -> dict | None:
+    """Consulta (ou devolve da sessão) o cadastro do alvo; None se o SISGRAN falhar."""
+    guardado = st.session_state.setdefault("cadastro", {})
+    if a["id"] in guardado:
+        return guardado[a["id"]]
+    try:
+        lotes = cadastro_dos_pontos(tuple(cd.pontos_do_alvo(a)), a["area_m2"])
+    except Exception as e:  # noqa: BLE001
+        st.warning(f"SISGRAN indisponível agora ({type(e).__name__}). Tente de novo em alguns minutos.")
+        return None
+    guardado[a["id"]] = cd.avaliar(a, [dict(l) for l in lotes])
+    return guardado[a["id"]]
+
+
+def tabela_cadastro(av: dict) -> pd.DataFrame:
+    return pd.DataFrame([{
+        "Indício": l["indicio"],
+        "Inscrição": l.get("codlote") or "—",
+        "Endereço": l.get("endereco") or "—",
+        "Loteamento / quadra / lote": (f"{l['parcelamento']} / Q{l['quadra']} / L{l['lote']}" if l.get("codlote") else "—"),
+        "Terreno (m²)": l.get("area_terreno_m2"),
+        "Edificada no cadastro (m²)": l.get("area_edificada_m2"),
+        "Uso": l.get("uso") or "—",
+        "Mudança detectada no lote (m², aprox.)": l["area_mudanca_m2"],
+    } for l in av["lotes"]])
 
 
 def link_google(a: dict) -> str:
@@ -247,6 +285,7 @@ def render(opc: dict, data_inicio, data_fim, catalogo_bairros: dict, endereco_de
         areas = areas_da_busca(opc["modo"], opc["bairros"], opc["raio_km"], ponto, catalogo_bairros)
         st.session_state["alvos"] = executar(areas, data_inicio.isoformat(), data_fim.isoformat())
         st.session_state["alvos_pagina"] = 1
+        st.session_state["cadastro"] = {}
         st.session_state["alvos_centro"] = [ponto[0], ponto[1]] if ponto else None
 
     res = st.session_state.get("alvos")
@@ -285,7 +324,16 @@ def render(opc: dict, data_inicio, data_fim, catalogo_bairros: dict, endereco_de
               returned_objects=[], key="mapa_alvos")
 
     st.subheader("📋 Lista de alvos")
-    df = tabela(alvos)
+    pagina = alvos[(st.session_state.get("alvos_pagina", 1) - 1) * POR_PAGINA:][:POR_PAGINA]
+    if st.button(f"📋 Consultar o cadastro municipal dos {len(pagina)} alvos da página atual",
+                 help="Consulta no SISGRAN (Prefeitura) os lotes sob cada alvo: inscrição, endereço oficial, "
+                      "área edificada cadastrada. Cerca de 7 s por alvo."):
+        barra = st.progress(0.0, text="Consultando o cadastro municipal...")
+        for i, a in enumerate(pagina, start=1):
+            consultar_cadastro(a)
+            barra.progress(i / len(pagina), text=f"Cadastro: alvo Nº {a['id']} ({i}/{len(pagina)})")
+        barra.empty()
+    df = tabela(alvos, st.session_state.get("cadastro"))
     st.dataframe(df, width="stretch", hide_index=True,
                  column_config={"Google Maps": st.column_config.LinkColumn("Google Maps", display_text="abrir")})
     st.download_button("⬇️ Baixar alvos (CSV)", data=df.to_csv(index=False).encode("utf-8-sig"),
@@ -310,7 +358,9 @@ def render(opc: dict, data_inicio, data_fim, catalogo_bairros: dict, endereco_de
                 st.markdown(f"**Mesma época do ano anterior:** variação {un} de {a['variacao_ano_anterior']:+.3f} "
                             f"(neste ano: {a['intensidade']:+.3f}) — "
                             + ("**sazonal**, já mudava assim." if a["sazonal"] else "não mudava assim: **mudança nova**."))
-            if st.toggle("Mostrar endereço aproximado", key=f"end_{a['id']}", on_change=manter_aberto):
+            if a["id"] in st.session_state.get("cadastro", {}) and st.session_state["cadastro"][a["id"]]["endereco"]:
+                st.markdown(f"**Endereço (cadastro municipal):** {st.session_state['cadastro'][a['id']]['endereco']}")
+            elif st.toggle("Mostrar endereço aproximado", key=f"end_{a['id']}", on_change=manter_aberto):
                 st.markdown(f"**Endereço aproximado:** {endereco_de(a['lat'], a['lon'])}")
             if "recorte" in a:
                 st.image(figura(a), width="stretch")
@@ -319,6 +369,17 @@ def render(opc: dict, data_inicio, data_fim, catalogo_bairros: dict, endereco_de
                            "marca quando a mudança apareceu.")
             else:
                 st.caption("Recorte não guardado para este alvo (fora dos 150 mais fortes da área).")
+            if st.toggle("📋 Cadastro municipal (SISGRAN)", key=f"cad_{a['id']}", on_change=manter_aberto):
+                with st.spinner("Consultando os lotes no SISGRAN..."):
+                    av = consultar_cadastro(a)
+                if av is not None:
+                    st.markdown(f"**{av['indicio']}**")
+                    st.dataframe(tabela_cadastro(av), width="stretch", hide_index=True)
+                    st.caption(
+                        f"Cadastro territorial da Prefeitura (SISGRAN/PLANURB), referência {av['data_cadastro'] or '—'}. "
+                        "Obras feitas depois dessa data naturalmente ainda não aparecem no cadastro. A área da "
+                        "mudança em cada lote é aproximada (pixels de 10 m; bordas pegam lotes vizinhos). "
+                        "É indício para vistoria, não prova de irregularidade.")
             col_m, col_c = st.columns([1, 1])
             with col_m:
                 if st.toggle("Mapa de alta resolução deste alvo", key=f"map_{a['id']}", on_change=manter_aberto):

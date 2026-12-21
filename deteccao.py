@@ -252,6 +252,7 @@ def detectar_alvos(cenas: list[dict], transform, epsg: int = 31981, origem: str 
             recorte_valido=np.stack([c["valido"][jan] for c in cenas]),
             recorte_mascara=rot[jan] == i,
             janela=(l0, c0),
+            transform=tuple(transform)[:6], epsg=epsg,
             ultima_limpa=max((j for j, v in enumerate(validos) if v[fatia][mascara].mean() >= 0.8),
                              default=len(cenas) - 1),
             origem=origem,

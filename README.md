@@ -20,7 +20,7 @@ streamlit run app.py
 
 O painel abre em `http://localhost:8501`. Escolha o período, os bairros e clique em **Executar Análise e Gerar Relatório**. Na primeira execução, o download das cenas leva cerca de 1 a 2 minutos para 12 bairros. Depois, os resultados ficam em cache por 1 hora.
 
-Acesso à internet necessário: `planetarycomputer.microsoft.com` e `*.blob.core.windows.net` (Sentinel-2), `data.inpe.br` (CBERS-4A, para a confirmação), `nominatim.openstreetmap.org` (endereços) e, no navegador, as CDNs do Leaflet/folium e `server.arcgisonline.com` (satélite de alta resolução).
+Acesso à internet necessário: `planetarycomputer.microsoft.com` e `*.blob.core.windows.net` (Sentinel-2), `data.inpe.br` (CBERS-4A, para a confirmação), `sisgranmaps.campogrande.ms.gov.br` (cadastro municipal), `nominatim.openstreetmap.org` (endereços) e, no navegador, as CDNs do Leaflet/folium e `server.arcgisonline.com` (satélite de alta resolução).
 
 ### Publicar no Streamlit Community Cloud
 
@@ -44,6 +44,23 @@ Para cada alvo o painel mostra o recorte de 320 × 320 m em todas as datas, a cu
 **Desempenho medido** (período 23/08 a 21/12/2026): raio de 1 km, ~20 s; cidade inteira (30 células de 5 km, 2 por vez, incluindo a mesma época do ano anterior), cerca de 7 min, com pico de memória de ~1 GB. Na cidade inteira foram 6.531 alvos, dos quais 3.180 sazonais (ocultos) e 3.351 mudanças novas: 2.144 Forte, 1.032 Moderado e 175 Fraco; 2.588 de nova cobertura e 763 de vegetação/solo exposto. Uma célula pode falhar por instabilidade do armazenamento do Planetary Computer; o painel avisa e, ao buscar de novo, só ela é refeita (as outras ficam em cache).
 
 ![Alvo](docs/alvo_detalhe.png)
+
+### Cadastro municipal (SISGRAN)
+
+No detalhe de cada alvo, o botão **📋 Cadastro municipal (SISGRAN)** consulta os lotes sob a mancha no cadastro territorial da Prefeitura (camada `vw_infra_imoveis`, referência 27/01/2025): inscrição, endereço oficial, loteamento/quadra/lote, área do terreno, **área edificada cadastrada** e uso. Também dá para consultar os 10 alvos da página de uma vez (cerca de 7 s por alvo); a tabela e o CSV ganham as colunas do cadastro.
+
+Cada lote recebe um indício:
+
+| Indício | Quando |
+|---|---|
+| 🔴 Obra em lote sem área edificada no cadastro | lote com 0 m² edificados (ou sem o dado) onde surgiu a mudança |
+| 🟠 Mudança maior que a área edificada cadastrada | telhado novo com área maior que a edificada + 100 m² (margem de 1 pixel) |
+| ⚪ Fora de lote cadastrado | rua, área pública ou loteamento ainda não cadastrado |
+| 🟢 Compatível | o lote já tem área edificada compatível |
+
+O indício do alvo é o mais grave entre os lotes com pelo menos 200 m² da mudança, para que um pixel de borda caindo num lote vizinho não decida o resultado. A área por lote é aproximada: até 12 pontos da máscara do alvo são consultados, e cada lote recebe a fração dos pontos que caíram nele.
+
+A Prefeitura bloqueia a extração integral da camada, então o painel faz só consultas pontuais, como um clique no mapa do próprio SISGRAN (no máximo 8 lotes por consulta, 2 consultas por segundo), com cache de 7 dias. O cadastro é de janeiro de 2025: obra posterior naturalmente ainda não aparece nele. É indício para vistoria, não prova de irregularidade.
 
 ## Como a detecção funciona (prioridade por bairro)
 
@@ -110,4 +127,5 @@ Na validação com 15 manchas de 2024–2025 ([plano e resultados](docs/plano_co
 - Imagens: Copernicus Sentinel-2 (ESA), via [Microsoft Planetary Computer](https://planetarycomputer.microsoft.com/).
 - Endereços: © OpenStreetMap contributors (Nominatim).
 - Mapa de alta resolução: Esri World Imagery (Esri, Maxar, Earthstar Geographics), carregado no navegador de quem usa o painel.
+- Cadastro: Prefeitura de Campo Grande / SISGRAN (PLANURB), cadastro territorial de imóveis, consultado lote a lote.
 - Confirmação: CBERS-4A WPM (INPE), via [catálogo STAC do INPE](https://data.inpe.br/stac/browser/).
