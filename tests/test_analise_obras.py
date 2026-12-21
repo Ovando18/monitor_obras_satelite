@@ -368,3 +368,33 @@ def test_com_tentativas_repassa_erro_persistente():
     with pytest.raises(RuntimeError, match="fora do ar"):
         ao.com_tentativas(sempre_falha, tentativas=3, dormir=lambda s: None)
     assert len(chamadas) == 3
+
+
+def test_com_tentativas_nao_repete_erro_de_programacao():
+    """Ex.: pandas 3 + stackstac 0.5.0 -> TypeError; repetir só atrasaria a mensagem."""
+    chamadas, esperas = [], []
+
+    def bug():
+        chamadas.append(1)
+        raise TypeError("to_datetime() got an unexpected keyword argument 'infer_datetime_format'")
+
+    with pytest.raises(TypeError):
+        ao.com_tentativas(bug, tentativas=3, dormir=esperas.append)
+    assert len(chamadas) == 1 and esperas == []
+
+
+def test_erro_temporario_classifica():
+    assert ao.erro_temporario(RuntimeError("Service is unavailable"))
+    assert ao.erro_temporario(ConnectionError("reset"))
+    assert ao.erro_temporario(OSError("timeout"))
+    assert not ao.erro_temporario(TypeError("x"))
+    assert not ao.erro_temporario(AttributeError("x"))
+
+
+def test_requirements_evita_pandas3_com_stackstac_antigo():
+    """O uv do Streamlit Cloud escolhia pandas 3 + stackstac 0.5.0 (quebrado)."""
+    from pathlib import Path
+    linhas = [l.split("#")[0].strip() for l in
+              (Path(__file__).resolve().parents[1] / "requirements.txt").read_text().splitlines()]
+    assert "pandas>=2.1,<3" in linhas
+    assert "stackstac>=0.5.1" in linhas

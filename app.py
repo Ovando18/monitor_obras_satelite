@@ -267,10 +267,17 @@ def executar_analise(bairros, data_inicio, data_fim, max_nuvens) -> dict:
             plt.close(fig)
             figuras[bairro] = buf.getvalue()
         except Exception as e:
-            erros.append(
-                f"Erro ao processar **{bairro}** (3 tentativas): {e}. Se for indisponibilidade do "
-                "Planetary Computer, tente executar de novo em alguns minutos."
-            )
+            if ao.erro_temporario(e):
+                erros.append(
+                    f"Erro ao processar **{bairro}** (após 3 tentativas): {e}. Provável indisponibilidade "
+                    "temporária do Planetary Computer; tente executar de novo em alguns minutos."
+                )
+            else:
+                erros.append(
+                    f"Erro interno ao processar **{bairro}**: {type(e).__name__}: {e}. Não é falha do "
+                    "serviço de imagens: costuma ser incompatibilidade de versões das bibliotecas "
+                    "(confira o requirements.txt e reinicie o app)."
+                )
     barra.progress(1.0, text="Concluído!")
 
     df_total = pd.DataFrame(resultados)

@@ -56,17 +56,27 @@ AREA_MIN_SOMBRA_PX = 30         # mancha escura contínua >= 0,3 ha
 LIMIAR_NEVOA = 0.007            # névoa: percentil 10 do azul acima do mínimo do período + isto
 
 
+# Erros de programação ou de versão de biblioteca: repetir não adianta.
+ERROS_DEFINITIVOS = (TypeError, AttributeError, NameError, ImportError, KeyError, IndexError, NotImplementedError)
+
+
+def erro_temporario(erro: BaseException) -> bool:
+    """True para falhas que podem passar sozinhas (rede, serviço fora do ar), False para bugs."""
+    return not isinstance(erro, ERROS_DEFINITIVOS)
+
+
 def com_tentativas(funcao, tentativas: int = 3, espera_inicial: float = 3.0, dormir=time.sleep):
     """
     Executa funcao() com novas tentativas e espera crescente (3 s, 6 s, ...). Serviços públicos
     como o Planetary Computer às vezes respondem "Service is unavailable" por alguns segundos.
+    Erros definitivos (ex.: TypeError por incompatibilidade de versões) são repassados na hora.
     Se todas as tentativas falharem, a última exceção é repassada.
     """
     for i in range(tentativas):
         try:
             return funcao()
-        except Exception:
-            if i == tentativas - 1:
+        except Exception as erro:
+            if i == tentativas - 1 or not erro_temporario(erro):
                 raise
             dormir(espera_inicial * (2 ** i))
 
