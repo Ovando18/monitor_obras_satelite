@@ -289,8 +289,8 @@ def rgb_visual(recorte: Recorte, p_baixo: float = 2, p_alto: float = 98) -> np.n
 # ------------------------------------------------- referência Sentinel-2 --
 @dataclass
 class ReferenciaS2:
-    """Sentinel-2 L2A limpo de data próxima, na grade de 10 m do bbox (B04, B03, B02)."""
-    dados: np.ndarray          # (3, linhas, colunas), reflectância de superfície
+    """Sentinel-2 L2A limpo de data próxima, na grade de 10 m do bbox (B04, B03, B02, B08)."""
+    dados: np.ndarray          # (4, linhas, colunas): vermelho, verde, azul, NIR (reflectância)
     data: date
     transform: Affine
     valido: np.ndarray | None = None   # pixels sem nuvem/sombra (mesma máscara da triagem)
@@ -325,7 +325,7 @@ def ler_referencia_s2(bbox, data_alvo: date, max_dias: int = 20, min_limpo: floa
     for it in items[:max_cenas]:
         def ler(it=it):
             return stackstac.stack(
-                [it], assets=["B04", "B03", "B02", "SCL"], bounds=limites, epsg=EPSG_SAIDA,
+                [it], assets=["B04", "B03", "B02", "B08", "SCL"], bounds=limites, epsg=EPSG_SAIDA,
                 resolution=10, rescale=False, dtype="float32", fill_value=np.float32(np.nan),
                 snap_bounds=False,
             ).compute().values[0]
@@ -333,8 +333,8 @@ def ler_referencia_s2(bbox, data_alvo: date, max_dias: int = 20, min_limpo: floa
         if arr.shape[1:] != (altura, largura):
             raise RuntimeError(f"grade do Sentinel-2 {arr.shape[1:]} difere da esperada {(altura, largura)}")
         pb = it.properties.get("s2:processing_baseline")
-        refl = ao.reflectancia(arr[:3], pb)
-        valido = ao.mascara_valida(arr[3], refl[2])
+        refl = ao.reflectancia(arr[:4], pb)
+        valido = ao.mascara_valida(arr[4], refl[2])
         if valido.mean() >= min_limpo:
             return ReferenciaS2(refl, it.datetime.date(), transform, valido)
     return None

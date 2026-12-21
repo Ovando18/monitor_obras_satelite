@@ -24,6 +24,7 @@ from datetime import date, timedelta
 from typing import Callable
 
 import numpy as np
+from rasterio.transform import Affine
 from scipy import ndimage as ndi
 
 import cbers
@@ -80,6 +81,7 @@ class Mancha:
     ndvi_antes: float | None = None
     ndvi_depois: float | None = None
     rotulo: str = ""
+    geometria: object = None   # contorno shapely em EPSG:31981 (sem ele, usa o bbox)
 
     def __post_init__(self):
         if self.primeira_depois <= self.ultima_antes:
@@ -141,6 +143,8 @@ class Qualidade:
     corrigido: bool = False
     data_referencia: date | None = None
     recorte: cbers.Recorte | None = None                # recorte já corrigido, se aprovado/incerto
+    referencia: cbers.ReferenciaS2 | None = None        # Sentinel-2 usado na verificação
+    mascara_suja: np.ndarray | None = None              # nuvem|sombra na grade de 10 m da referência
 
     @property
     def aprovada(self) -> bool:
@@ -309,6 +313,7 @@ def avaliar_qualidade(recorte: cbers.Recorte, referencia: cbers.ReferenciaS2 | N
         q.recorte = recorte
         return q
     q.data_referencia = referencia.data
+    q.referencia = referencia
 
     s2 = np.nanmean(referencia.dados[:3], axis=0)
     if referencia.valido is not None:
@@ -340,6 +345,7 @@ def avaliar_qualidade(recorte: cbers.Recorte, referencia: cbers.ReferenciaS2 | N
         limpo = np.where(sujo, ndi.shift(previsto, (norte / 10.0, -leste / 10.0), order=1, mode="nearest"), cb10)
         norte, leste, confiavel, _ = medir_deslocamento(s2, limpo)
 
+    q.mascara_suja = nuvem | sombra
     q.deslocamento_m = (round(norte, 1), round(leste, 1))
     q.deslocamento_confiavel = confiavel
     q.fracao_nuvem = float(nuvem[li10, cj10][ref_ok].mean())
@@ -503,16 +509,29 @@ def resolver_janela(mancha: Mancha, aquisicoes: list[cbers.Aquisicao], fim: date
 CONTEXTO_M = 600.0     # co-registro e nuvens medidos num recorte de ~1,2 km em volta da mancha
 
 
+def contexto_da_mancha(mancha: Mancha, contexto_m: float = CONTEXTO_M):
+    lon_c = (mancha.bbox[0] + mancha.bbox[2]) / 2
+    lat_c = (mancha.bbox[1] + mancha.bbox[3]) / 2
+    # cobre ao menos a mancha inteira mais a margem (manchas grandes ampliam o contexto)
+    meia_x = (mancha.bbox[2] - mancha.bbox[0]) * 111_320 * np.cos(np.radians(lat_c)) / 2
+    meia_y = (mancha.bbox[3] - mancha.bbox[1]) * 111_320 / 2
+    meia = max(contexto_m, max(meia_x, meia_y) + cbers.MARGEM_M)
+    return cbers.bbox_com_margem((lon_c, lat_c, lon_c, lat_c), meia)
+
+
+L4_MEDICAO = ("red", "green", "blue", "nir")
+
+
 def criar_avaliador(mancha: Mancha, contexto_m: float = CONTEXTO_M, cache_dir=None,
-                    leitor_referencia=None) -> Callable[[cbers.Aquisicao], Qualidade]:
+                    leitor_referencia=None, exigir_l4: bool = False) -> Callable[[cbers.Aquisicao], Qualidade]:
     """
     Avaliador real para resolver_janela: lê o recorte de contexto da aquisição (fusionado de
     2 m; sem fusionado, vermelho/verde/azul do L4 a 10 m), o Sentinel-2 limpo mais próximo
     e aplica avaliar_qualidade na região da mancha mais a margem de 100 m.
+    Com `exigir_l4`, aquisição sem as 4 bandas do L4 (necessárias para medir) fica no máximo
+    "incerta": serve de imagem, mas a regra da janela continua procurando uma com L4.
     """
-    lon_c = (mancha.bbox[0] + mancha.bbox[2]) / 2
-    lat_c = (mancha.bbox[1] + mancha.bbox[3]) / 2
-    contexto = cbers.bbox_com_margem((lon_c, lat_c, lon_c, lat_c), contexto_m)
+    contexto = contexto_da_mancha(mancha, contexto_m)
     regiao = cbers.bbox_com_margem(mancha.bbox, cbers.MARGEM_M)
     ler_ref = leitor_referencia or cbers.ler_referencia_s2
 
@@ -524,6 +543,370 @@ def criar_avaliador(mancha: Mancha, contexto_m: float = CONTEXTO_M, cache_dir=No
                                    cache_dir=cache_dir)
         else:
             return Qualidade("reprovada", motivos=["aquisição sem bandas visíveis"])
-        return avaliar_qualidade(recorte, ler_ref(contexto, aq.data), regiao)
+        q = avaliar_qualidade(recorte, ler_ref(contexto, aq.data), regiao)
+        if exigir_l4 and q.aprovada and not all(b in aq.l4 for b in L4_MEDICAO):
+            q.situacao = "incerta"
+            q.motivos.append("sem as bandas do L4 para medir vegetação e solo")
+        return q
 
     return avaliar
+
+
+# ======================================================================
+# Fase 3 — medição, status da confirmação e painel visual
+# ======================================================================
+LIMIAR_CONFIRMA = 0.50          # mudança CBERS em ≥ 50% da mancha → CONFIRMADO
+LIMIAR_NAO_CONFIRMA = 0.20      # ≤ 20% → CBERS não vê a mudança
+MIN_OBSERVADO = 0.50            # pelo menos metade da mancha observável nas duas datas
+MIN_PIXELS_CALIBRACAO = 300     # pixels limpos fora da mancha para calibrar o L4 contra o S2
+
+STATUS_ICONE = {"CONFIRMADO": "✅", "NÃO CONFIRMADO": "❌", "INCONCLUSIVO": "⚠️", "PENDENTE": "⏳"}
+
+
+@dataclass
+class Medicao:
+    """L4 de uma data em reflectância calibrada contra o Sentinel-2 do mesmo dia (grade de 10 m)."""
+    data: date
+    bandas: dict                 # red, green, blue, nir
+    valido: np.ndarray           # sem dado, nuvem e sombra excluídos
+    transform: Affine | None = None
+    deslocamento_m: tuple[float, float] | None = None
+
+
+def geometria_utm(mancha: Mancha):
+    """Contorno da mancha em EPSG:31981 (o bbox, se a mancha não tiver contorno)."""
+    if mancha.geometria is not None:
+        return mancha.geometria
+    from rasterio.warp import transform_bounds
+    from shapely.geometry import box
+    return box(*transform_bounds("EPSG:4326", f"EPSG:{cbers.EPSG_SAIDA}", *mancha.bbox))
+
+
+def mascara_da_mancha(mancha: Mancha, transform, forma) -> np.ndarray:
+    """Pixels da grade cujo centro cai dentro da mancha."""
+    from rasterio.features import rasterize
+    return rasterize([(geometria_utm(mancha), 1)], out_shape=forma, transform=transform,
+                     fill=0, dtype="uint8").astype(bool)
+
+
+def calibrar_l4(l4: cbers.Recorte, referencia: cbers.ReferenciaS2, mascara_suja=None,
+                excluir=None, data: date | None = None) -> Medicao | None:
+    """
+    Converte o L4 (DN de 10 bits, sem calibração) em reflectância comparável ao Sentinel-2:
+    co-registra ao S2 do mesmo dia e ajusta cada banda por regressão sobre os pixels limpos
+    fora da mancha (`excluir`). Assim a medição dentro da mancha é independente do S2.
+    """
+    if l4.dados.shape[0] != 4 or referencia.dados.shape[0] < 4:
+        raise ValueError("calibração precisa de vermelho, verde, azul e NIR nos dois sensores")
+    if l4.dados.shape[1:] != referencia.dados.shape[1:]:
+        raise ValueError("L4 e Sentinel-2 em grades diferentes")
+    ref_ok = referencia.valido if referencia.valido is not None else np.ones(l4.dados.shape[1:], bool)
+    norte, leste, confiavel, _ = medir_deslocamento(np.where(ref_ok, referencia.dados[0], np.nan), l4.dados[0])
+    dados = l4.dados
+    if confiavel and np.hypot(norte, leste) > 0.5:
+        desl = (-norte / 10.0, leste / 10.0)
+        dados = np.stack([ndi.shift(_preencher(b), desl, order=1, mode="nearest") for b in l4.dados])
+        fora = ndi.shift(np.isfinite(l4.dados).all(axis=0).astype(float), desl, order=0, cval=0.0) < 0.5
+        dados[:, fora] = np.nan
+    valido = np.isfinite(dados).all(axis=0) & ref_ok
+    if mascara_suja is not None:
+        valido &= ~mascara_suja
+    calib = valido & (~excluir if excluir is not None else True)
+    if calib.sum() < MIN_PIXELS_CALIBRACAO:
+        return None
+    bandas = {}
+    for i, nome in enumerate(L4_MEDICAO):
+        alvo = dados[i]
+        conv = cbers.ao._normalizar_radiometria(alvo, referencia.dados[i], calib)
+        if conv is alvo:            # regressão não convergiu
+            return None
+        bandas[nome] = conv
+    return Medicao(data or referencia.data, bandas, valido, l4.transform,
+                   (round(norte, 1), round(leste, 1)) if confiavel else None)
+
+
+def medir_mudanca(antes: Medicao, depois: Medicao, mascara: np.ndarray) -> tuple[float, float]:
+    """
+    (fração da mancha com mudança, fração da mancha observável nas duas datas), pelos mesmos
+    critérios da triagem (supressão de vegetação ou exposição de solo / cobertura nova).
+    """
+    ao = cbers.ao
+    a, d = antes.bandas, depois.bandas
+    sup, exp = ao.criterios_mudanca(
+        ao.ndvi(a["red"], a["nir"]), ao.brilho_visivel(a["red"], a["green"], a["blue"]),
+        ao.ndvi(d["red"], d["nir"]), ao.brilho_visivel(d["red"], d["green"], d["blue"]))
+    obs = mascara & antes.valido & depois.valido
+    n_mancha = max(int(mascara.sum()), 1)
+    if not obs.any():
+        return 0.0, 0.0
+    return float((sup | exp)[obs].mean()), float(obs.sum() / n_mancha)
+
+
+def decidir_status(tem_antes: bool, tem_depois: bool, fracao: float | None,
+                   fracao_observada: float = 1.0, incerta: bool = False,
+                   d3_pendente: bool = False, fracao_sazonal: float | None = None,
+                   fracao_segunda: float | None = None, motivo_sem_medida: str = "") -> tuple[str, str]:
+    """Status e motivo (docs/plano_confirmacao_cbers4a.md, seção 5). Função pura."""
+    pct = lambda x: f"{x:.0%}"  # noqa: E731
+    if not tem_depois:
+        return "PENDENTE", "ainda não há imagem CBERS-4A limpa depois da mudança (até 12 meses)"
+    if not tem_antes:
+        return "INCONCLUSIVO", "não há imagem CBERS-4A limpa antes da mudança em até 12 meses"
+    if fracao is None:
+        return "INCONCLUSIVO", motivo_sem_medida or "não foi possível medir a mancha no CBERS-4A"
+    if fracao_observada < MIN_OBSERVADO:
+        return "INCONCLUSIVO", f"só {pct(fracao_observada)} da mancha visível nas duas imagens"
+    if incerta:
+        return "INCONCLUSIVO", (f"mudança em {pct(fracao)} da mancha, mas a posição ou a referência "
+                                "de uma das imagens não pôde ser verificada")
+    if fracao >= LIMIAR_CONFIRMA:
+        if fracao_sazonal is not None and fracao_sazonal <= LIMIAR_NAO_CONFIRMA:
+            return "NÃO CONFIRMADO", ("a área já tinha esse aspecto na mesma estação do ano anterior "
+                                      "(efeito sazonal, não obra)")
+        if d3_pendente:
+            return "INCONCLUSIVO", (f"mudança em {pct(fracao)} da mancha, mas sem imagem da mesma "
+                                    "estação do ano anterior para descartar efeito sazonal")
+        return "CONFIRMADO", f"o CBERS-4A também vê a mudança, em {pct(fracao)} da mancha"
+    if fracao <= LIMIAR_NAO_CONFIRMA:
+        if fracao_segunda is None:
+            return "INCONCLUSIVO", (f"o CBERS-4A vê mudança em só {pct(fracao)} da mancha e não há "
+                                    "outra imagem depois para desempatar com o Sentinel-2")
+        if fracao_segunda <= LIMIAR_NAO_CONFIRMA:
+            return "NÃO CONFIRMADO", ("duas imagens CBERS-4A depois da data não mostram a mudança "
+                                      f"({pct(fracao)} e {pct(fracao_segunda)} da mancha)")
+        return "INCONCLUSIVO", (f"as imagens CBERS-4A depois discordam ({pct(fracao)} e "
+                                f"{pct(fracao_segunda)} da mancha)")
+    return "INCONCLUSIVO", f"mudança em {pct(fracao)} da mancha (entre 20% e 50%)"
+
+
+ORDEM_PRIORIDADE = ["BAIXA", "MÉDIA", "ALTA (Crítica)"]
+ICONE_PRIORIDADE = {"BAIXA": "🟢", "MÉDIA": "🟡", "ALTA (Crítica)": "🔴"}
+
+
+def prioridade_final(prioridade: str, status: str) -> tuple[str, str, str]:
+    """
+    (prioridade, ícone, anotação). NÃO CONFIRMADO cai um nível; CONFIRMADO ganha a marca
+    "confirmado pelo CBERS-4A"; PENDENTE e INCONCLUSIVO não mudam a prioridade da triagem.
+    """
+    if prioridade not in ORDEM_PRIORIDADE:
+        raise ValueError(f"prioridade desconhecida: {prioridade}")
+    if status == "NÃO CONFIRMADO" and prioridade != "BAIXA":
+        nova = ORDEM_PRIORIDADE[ORDEM_PRIORIDADE.index(prioridade) - 1]
+        return nova, ICONE_PRIORIDADE[nova], f"rebaixada de {prioridade}: CBERS-4A não confirmou"
+    if status == "CONFIRMADO":
+        return prioridade, ICONE_PRIORIDADE[prioridade], "confirmado pelo CBERS-4A"
+    return prioridade, ICONE_PRIORIDADE[prioridade], ""
+
+
+@dataclass
+class Confirmacao:
+    status: str
+    motivo: str
+    janela: ResultadoJanela
+    fracao_mudanca: float | None = None
+    fracao_observada: float | None = None
+    fracao_sazonal: float | None = None
+    fracao_segunda: float | None = None
+    segunda_depois: Candidata | None = None
+    medicoes: dict = field(default_factory=dict)       # data -> Medicao
+    mascara: np.ndarray | None = None                  # mancha na grade de 10 m do contexto
+    transform: Affine | None = None
+    referencia_depois: cbers.ReferenciaS2 | None = None   # Sentinel-2 mostrado no painel
+
+    @property
+    def icone(self) -> str:
+        return STATUS_ICONE[self.status]
+
+    def linha_relatorio(self) -> dict:
+        """Colunas do relatório CSV/HTML."""
+        d = lambda c: c.data.strftime("%d/%m/%Y") if c else ""  # noqa: E731
+        return {
+            "Status CBERS": f"{self.icone} {self.status}",
+            "Motivo CBERS": self.motivo,
+            "Data antes (CBERS)": d(self.janela.antes),
+            "Data depois (CBERS)": d(self.janela.depois),
+            "Janela (meses)": self.janela.meses,
+            "Dúvida": ", ".join(self.janela.duvidas),
+            "Mudança CBERS (%)": None if self.fracao_mudanca is None else round(100 * self.fracao_mudanca),
+        }
+
+
+def medir_aquisicao(aq: cbers.Aquisicao, q: Qualidade, contexto, excluir, cache_dir=None) -> Medicao | None:
+    """Lê as 4 bandas do L4 a 10 m no contexto e calibra contra o S2 do controle de qualidade."""
+    if q.referencia is None or not all(b in aq.l4 for b in L4_MEDICAO):
+        return None
+    l4 = cbers.ler_l4(aq, contexto, bandas=L4_MEDICAO, resolucao=10.0, cache_dir=cache_dir)
+    return calibrar_l4(l4, q.referencia, q.mascara_suja, excluir, data=aq.data)
+
+
+def confirmar(mancha: Mancha, fim: date, hoje: date, aquisicoes=None, avaliador=None,
+              medidor=None, cache_dir=None, leitor_referencia=None) -> Confirmacao:
+    """
+    Confirmação completa de uma mancha: regra da janela, medição antes/depois e status.
+    `avaliador(aq) -> Qualidade` e `medidor(aq, qualidade) -> Medicao | None` podem ser
+    trocados (testes); por padrão leem o INPE e o Planetary Computer.
+    """
+    contexto = contexto_da_mancha(mancha)
+    transform, largura, altura = cbers.grade_saida(contexto, 10.0)
+    mascara = mascara_da_mancha(mancha, transform, (altura, largura))
+    excluir = ndi.binary_dilation(mascara, iterations=3)
+    if aquisicoes is None:
+        fim_ef = min(fim, hoje)
+        aquisicoes = cbers.buscar_aquisicoes(mancha.bbox, subtrair_meses(fim_ef, MAX_MESES).isoformat(),
+                                             fim_ef.isoformat())
+    base = avaliador or criar_avaliador(mancha, cache_dir=cache_dir, exigir_l4=True)
+    cache_q: dict = {}
+
+    def avaliar(aq):
+        if aq.chave not in cache_q:
+            cache_q[aq.chave] = base(aq)
+        return cache_q[aq.chave]
+
+    medir_base = medidor or (lambda aq, q: medir_aquisicao(aq, q, contexto, excluir, cache_dir))
+    cache_m: dict = {}
+
+    def medir(c: Candidata):
+        if c.aquisicao.chave not in cache_m:
+            cache_m[c.aquisicao.chave] = medir_base(c.aquisicao, c.qualidade)
+        return cache_m[c.aquisicao.chave]
+
+    r = resolver_janela(mancha, aquisicoes, fim, hoje, avaliar)
+    conf = Confirmacao("PENDENTE", "", r, mascara=mascara, transform=transform)
+
+    def fechar(status, motivo):
+        conf.status, conf.motivo = status, motivo
+        conf.medicoes = {k[0]: m for k, m in cache_m.items() if m is not None}
+        if r.depois is not None:
+            conf.referencia_depois = r.depois.qualidade.referencia
+        else:   # sem CBERS depois: o painel mostra o Sentinel-2 em que a mudança apareceu
+            try:
+                ler = leitor_referencia or cbers.ler_referencia_s2
+                conf.referencia_depois = ler(contexto, mancha.primeira_depois)
+            except Exception:  # noqa: BLE001 - o painel é acessório; o status já está decidido
+                conf.referencia_depois = None
+        return conf
+
+    if r.depois is None or r.antes is None:
+        return fechar(*decidir_status(r.antes is not None, r.depois is not None, None))
+    m_antes, m_depois = medir(r.antes), medir(r.depois)
+    if m_antes is None or m_depois is None:
+        return fechar(*decidir_status(True, True, None, motivo_sem_medida=(
+            "sem L4 ou sem Sentinel-2 limpo para medir vegetação e solo; só há a imagem para conferência visual")))
+    f, obs = medir_mudanca(m_antes, m_depois, mascara)
+    conf.fracao_mudanca, conf.fracao_observada = f, obs
+    incerta = not (r.antes.qualidade.aprovada and r.depois.qualidade.aprovada)
+
+    # D3: comparar com a mesma estação do ano anterior
+    if r.referencia_sazonal is not None:
+        m_saz = medir(r.referencia_sazonal)
+        if m_saz is not None:
+            conf.fracao_sazonal = medir_mudanca(m_saz, m_depois, mascara)[0]
+    d3_pendente = "D3" in r.pendentes
+
+    # D4: o CBERS não vê a mudança que o Sentinel-2 viu → buscar outra imagem depois
+    if not incerta and obs >= MIN_OBSERVADO and f <= LIMIAR_NAO_CONFIRMA:
+        r2 = resolver_janela(mancha, aquisicoes, fim, hoje, avaliar, duvidas_extras=("D4",))
+        outras = [c for c in r2.avaliadas if c.papel == "depois" and c.qualidade.aprovada
+                  and c.data != r.depois.data]
+        conf.janela = r2
+        if outras:
+            seg = max(outras, key=lambda c: c.data)
+            m_seg = medir(seg)
+            if m_seg is not None:
+                conf.segunda_depois = seg
+                conf.fracao_segunda = medir_mudanca(m_antes, m_seg, mascara)[0]
+
+    return fechar(*decidir_status(True, True, f, obs, incerta, d3_pendente,
+                                  conf.fracao_sazonal, conf.fracao_segunda))
+
+
+# ------------------------------------------------------------ painel visual --
+ZOOM_MIN_M = 240.0
+MARGEM_ZOOM_M = 60.0
+
+
+def _janela_zoom(transform, forma, limites):
+    xmin, ymin, xmax, ymax = limites
+    res = transform.a
+    c0 = max(0, int(np.floor((xmin - transform.c) / res)))
+    c1 = min(forma[1], int(np.ceil((xmax - transform.c) / res)))
+    l0 = max(0, int(np.floor((transform.f - ymax) / res)))
+    l1 = min(forma[0], int(np.ceil((transform.f - ymin) / res)))
+    return slice(l0, l1), slice(c0, c1), (transform.c + c0 * res, transform.f - l0 * res, res)
+
+
+def _desenhar_contorno(ax, geom, origem):
+    x0, y0, res = origem
+    partes = getattr(geom, "geoms", [geom])
+    for p in partes:
+        xs, ys = p.exterior.xy
+        ax.plot([(x - x0) / res - 0.5 for x in xs], [(y0 - y) / res - 0.5 for y in ys],
+                color="#ffd400", linewidth=1.6)
+
+
+def figura_confirmacao(conf: Confirmacao, mancha: Mancha):
+    """
+    Painel: CBERS-4A antes | CBERS-4A depois | Sentinel-2 da data do "depois", todos com o
+    contorno da mancha e o mesmo enquadramento (mancha + 60 m, no mínimo 240 × 240 m).
+    """
+    import matplotlib.pyplot as plt
+
+    geom = geometria_utm(mancha)
+    xmin, ymin, xmax, ymax = geom.bounds
+    cx, cy = (xmin + xmax) / 2, (ymin + ymax) / 2
+    meia = max(ZOOM_MIN_M, max(xmax - xmin, ymax - ymin) + 2 * MARGEM_ZOOM_M) / 2
+    limites = (cx - meia, cy - meia, cx + meia, cy + meia)
+
+    r = conf.janela
+    fig, axes = plt.subplots(1, 3, figsize=(13, 4.9))
+    titulo = f"CBERS-4A: {conf.status} — {conf.motivo}"   # sem emoji: a fonte do matplotlib não tem
+    fig.suptitle(titulo, fontsize=11, fontweight="bold", wrap=True)
+
+    def painel_cbers(ax, cand, rotulo):
+        ax.axis("off")
+        med = conf.medicoes.get(cand.data) if cand is not None else None
+        if (cand is not None and med is not None and conf.transform is not None
+                and (cand.qualidade.recorte is None or cand.qualidade.recorte.resolucao > 2)):
+            # só L4 (10 m): mostra a reflectância calibrada, com as cores do Sentinel-2
+            b = med.bandas
+            rgb = cbers.ao.rgb_visual(b["red"], b["green"], b["blue"])
+            li, cj, origem = _janela_zoom(conf.transform, rgb.shape[:2], limites)
+            ax.imshow(rgb[li, cj], interpolation="nearest")
+            _desenhar_contorno(ax, geom, origem)
+            ax.set_title(f"CBERS-4A {rotulo}: {cand.data:%d/%m/%Y} (L4, 10 m)", fontsize=10)
+            return
+        if cand is None or cand.qualidade.recorte is None:
+            ax.text(0.5, 0.5, f"sem imagem CBERS-4A {rotulo}\n(até 12 meses)", ha="center",
+                    va="center", fontsize=10, color="#555")
+            ax.set_title(f"CBERS-4A {rotulo}", fontsize=10)
+            return
+        rec = cand.qualidade.recorte
+        rgb = cbers.rgb_visual(rec)
+        li, cj, origem = _janela_zoom(rec.transform, rec.dados.shape[1:], limites)
+        ax.imshow(rgb[li, cj], interpolation="nearest")
+        _desenhar_contorno(ax, geom, origem)
+        tipo = "2 m" if rec.resolucao <= 2 else f"{rec.resolucao:.0f} m (L4)"
+        sit = "" if cand.qualidade.aprovada else f" — {cand.qualidade.situacao}"
+        ax.set_title(f"CBERS-4A {rotulo}: {cand.data:%d/%m/%Y} ({tipo}){sit}", fontsize=10)
+
+    painel_cbers(axes[0], r.antes, "antes")
+    painel_cbers(axes[1], r.depois, "depois")
+
+    ax = axes[2]
+    ax.axis("off")
+    ref = conf.referencia_depois
+    if ref is not None:
+        rgb = cbers.ao.rgb_visual(ref.dados[0], ref.dados[1], ref.dados[2])
+        li, cj, origem = _janela_zoom(ref.transform, ref.dados.shape[1:], limites)
+        ax.imshow(rgb[li, cj], interpolation="nearest")
+        _desenhar_contorno(ax, geom, origem)
+        ax.set_title(f"Sentinel-2 {ref.data:%d/%m/%Y} (10 m) e a mancha", fontsize=10)
+    else:
+        ax.text(0.5, 0.5, "sem Sentinel-2 de referência", ha="center", va="center", color="#555")
+
+    rodape = r.resumo()
+    if conf.fracao_mudanca is not None:
+        rodape += f" | mudança CBERS: {conf.fracao_mudanca:.0%} da mancha"
+    fig.text(0.5, 0.02, rodape, ha="center", fontsize=8.5, color="#333", wrap=True)
+    fig.tight_layout(rect=(0, 0.05, 1, 0.93))
+    return fig

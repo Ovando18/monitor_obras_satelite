@@ -245,6 +245,35 @@ def _normalizar_radiometria(alvo: np.ndarray, ref: np.ndarray, valido: np.ndarra
     return (alvo - b) / a
 
 
+def criterios_mudanca(ndvi_a, brilho_a, ndvi_d, brilho_d) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Critérios de mudança por pixel entre "antes" e "depois" (reflectâncias comparáveis).
+    Usados pela triagem Sentinel-2 e pela confirmação CBERS-4A (mesma regra nos dois).
+    """
+    d_ndvi = ndvi_a - ndvi_d
+    d_brilho = brilho_d - brilho_a
+    with np.errstate(invalid="ignore"):
+        # (1) Supressão de vegetação: era vegetado, perdeu vigor de forma marcante e TERMINOU
+        #     como superfície não vegetada (solo/cobertura). Capim seco, pasto na estiagem e
+        #     árvores sem folha ficam acima de NDVI_MAX_DEPOIS; cicatriz de queimada escurece.
+        supressao = (
+            (d_ndvi > LIMIAR_QUEDA_NDVI)
+            & (ndvi_a > NDVI_VEGETADO_ANTES)
+            & (ndvi_d < NDVI_MAX_DEPOIS)
+            & (d_brilho > LIMIAR_ESCURECIMENTO)
+        )
+        # (2) Exposição de solo / nova cobertura: lote com alguma vegetação (terreno vago,
+        #     gramado) que ficou claro e sem vegetação. Telhados já existentes (NDVI baixo
+        #     antes) não entram: variação de brilho deles é efeito de sol/sombra, não obra.
+        exposicao = (
+            (d_brilho > LIMIAR_AUMENTO_BRILHO)
+            & (ndvi_d < NDVI_MAX_DEPOIS)
+            & (ndvi_a >= NDVI_LOTE_ANTES)
+            & (d_ndvi > LIMIAR_QUEDA_NDVI_EXPOSICAO)
+        )
+    return supressao, exposicao
+
+
 def analisar_alteracao_obras(cenas: list[dict]) -> dict:
     """
     cenas: lista cronológica de dicionários com reflectâncias 'red','green','blue','nir'
@@ -271,37 +300,19 @@ def analisar_alteracao_obras(cenas: list[dict]) -> dict:
 
     supressao = np.ones(ndvi_a.shape, dtype=bool)
     exposicao = np.ones(ndvi_a.shape, dtype=bool)
+    ndvis_depois = []
 
     for c in depois:
         v = c["valido"] & observado
         observado &= v
         norm = {k: _normalizar_radiometria(c[k], ref[k], v) for k in bandas}
         ndvi_d = ndvi(norm["red"], norm["nir"])
+        ndvis_depois.append(np.where(v, ndvi_d, np.nan))
         brilho_d = brilho_visivel(norm["red"], norm["green"], norm["blue"])
 
-        d_ndvi = ndvi_a - ndvi_d
-        d_brilho = brilho_d - brilho_a
-
-        # (1) Supressão de vegetação: era vegetado, perdeu vigor de forma marcante e TERMINOU
-        #     como superfície não vegetada (solo/cobertura). Capim seco, pasto na estiagem e
-        #     árvores sem folha ficam acima de NDVI_MAX_DEPOIS; cicatriz de queimada escurece.
-        supressao &= (
-            v
-            & (d_ndvi > LIMIAR_QUEDA_NDVI)
-            & (ndvi_a > NDVI_VEGETADO_ANTES)
-            & (ndvi_d < NDVI_MAX_DEPOIS)
-            & (d_brilho > LIMIAR_ESCURECIMENTO)
-        )
-        # (2) Exposição de solo / nova cobertura: lote com alguma vegetação (terreno vago,
-        #     gramado) que ficou claro e sem vegetação. Telhados já existentes (NDVI baixo
-        #     antes) não entram: variação de brilho deles é efeito de sol/sombra, não obra.
-        exposicao &= (
-            v
-            & (d_brilho > LIMIAR_AUMENTO_BRILHO)
-            & (ndvi_d < NDVI_MAX_DEPOIS)
-            & (ndvi_a >= NDVI_LOTE_ANTES)
-            & (d_ndvi > LIMIAR_QUEDA_NDVI_EXPOSICAO)
-        )
+        sup, exp = criterios_mudanca(ndvi_a, brilho_a, ndvi_d, brilho_d)
+        supressao &= v & sup
+        exposicao &= v & exp
 
     bruto = (supressao | exposicao) & observado
     # Abertura morfológica 3x3: elimina faixas de 1-2 px nas bordas entre vegetação e área
@@ -340,4 +351,54 @@ def analisar_alteracao_obras(cenas: list[dict]) -> dict:
         "icone": icone,
         "indicio": "; ".join(indicios),
         "mascara": mascara,
+        # para a confirmação com CBERS-4A (extrair_manchas)
+        "ndvi_antes": ndvi_a,
+        "ndvi_depois": _mediana_sem_aviso(ndvis_depois),
+        "indice_primeira_depois": n_antes,
     }
+
+
+def _mediana_sem_aviso(arrays):
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        return np.nanmedian(np.stack(arrays), axis=0)
+
+
+def _data_da_cena(cena: dict):
+    """Data (datetime.date) de uma cena: campo 'dia', se houver, ou 'data' em dd/mm/aaaa."""
+    from datetime import datetime
+    if cena.get("dia") is not None:
+        return cena["dia"]
+    return datetime.strptime(cena["data"], "%d/%m/%Y").date()
+
+
+def extrair_manchas(analise: dict, cenas: list[dict], transform, epsg: int = 31981) -> list[dict]:
+    """
+    Separa a máscara da análise em manchas (conectividade-8), da maior para a menor. Cada
+    mancha traz o contorno (shapely, na projeção `epsg`), o bbox em lon/lat, a área, a
+    última data Sentinel-2 ainda sem a mudança, a primeira já com ela e o NDVI mediano
+    antes e depois. `transform` é o Affine da grade das cenas.
+    """
+    from rasterio.features import shapes
+    from rasterio.warp import transform_bounds
+    from shapely.geometry import shape
+    from shapely.ops import unary_union
+
+    rotulos, n = ndimage.label(analise["mascara"], structure=np.ones((3, 3), dtype=bool))
+    k = analise["indice_primeira_depois"]
+    ultima_antes, primeira_depois = _data_da_cena(cenas[k - 1]), _data_da_cena(cenas[k])
+    manchas = []
+    for i in range(1, n + 1):
+        sel = rotulos == i
+        geom = unary_union([shape(g) for g, v in shapes(sel.astype(np.uint8), mask=sel, transform=transform) if v == 1])
+        manchas.append({
+            "geometria": geom,
+            "bbox": transform_bounds(f"EPSG:{epsg}", "EPSG:4326", *geom.bounds),
+            "area_m2": float(sel.sum() * PIXEL_M2),
+            "ultima_antes": ultima_antes,
+            "primeira_depois": primeira_depois,
+            "ndvi_antes": float(np.nanmedian(analise["ndvi_antes"][sel])),
+            "ndvi_depois": float(np.nanmedian(analise["ndvi_depois"][sel])),
+        })
+    return sorted(manchas, key=lambda m: -m["area_m2"])

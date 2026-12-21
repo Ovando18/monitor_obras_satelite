@@ -83,13 +83,13 @@ Todo relatório registra: **janela usada** (4, 6, 9 ou 12 meses), **código da d
 | Status | Critério |
 |---|---|
 | ✅ **CONFIRMADO** | No CBERS, "antes" vegetado ou vago e "depois" com solo exposto ou cobertura nova em ≥ 50% da mancha |
-| ❌ **NÃO CONFIRMADO** | O CBERS "depois" mostra a área igual ao "antes" (vegetação ou uso inalterado) |
+| ❌ **NÃO CONFIRMADO** | Duas imagens CBERS "depois" mostram a área igual ao "antes" (≤ 20% da mancha), ou a área já tinha esse aspecto na mesma estação do ano anterior (efeito sazonal) |
 | ⚠️ **INCONCLUSIVO** | Imagens existem, mas com nuvem, borda ou co-registro ruim, ou a medição fica entre 20% e 50% |
 | ⏳ **PENDENTE** | Ainda não há cena CBERS "depois" dentro do limite de 12 meses. É o caso atual de todas as detecções de ago–dez/2026. |
 
 Regras de prioridade:
 - ALTA ou MÉDIA **não confirmadas** caem um nível e recebem a anotação.
-- **CONFIRMADO** fica marcado no relatório como "verificado a 2 m".
+- **CONFIRMADO** fica marcado no relatório como "confirmado pelo CBERS-4A". A medição usa o L4 reamostrado a 10 m; o fusionado de 2 m é para conferência visual.
 - **PENDENTE não muda a prioridade**: a vistoria continua valendo pela triagem.
 
 ## 6. Mudanças no app
@@ -128,7 +128,7 @@ Regras de prioridade:
 |---|---|---|
 | 1 ✅ | `cbers.py`: busca por contorno, leitura de recortes (fusionado e L4), cache e retentativas | Testes de leitura com recortes gravados |
 | 2 ✅ | Regra da janela (D1–D5) e controle de qualidade | Testes unitários da janela e da qualidade |
-| 3 | Medição, classificação e painel visual | Testes de status |
+| 3 ✅ | Medição, classificação e painel visual | Testes de status |
 | 4 | Validação real em 2025 | Taxa de confirmação medida e limiares ajustados |
 | 5 | Integração no app e no relatório | Teste de ponta a ponta no navegador sem erros |
 
@@ -197,6 +197,57 @@ Com `CBERS_REDE=1`, um teste real reproduz a janela retroativa na Vila Nasser:
 - A cena de 13/09/2025 é pulada por ter 46% de nuvem.
 
 Para uma mancha de hoje, a janela vai a 12 meses e fica **pendente** com o "antes" de 15/01/2026.
+
+### Fase 3 — concluída em 21/12/2026
+
+**Da triagem para a confirmação** (`analise_obras.py`):
+- `extrair_manchas` transforma a máscara da triagem em manchas com contorno (UTM 21S), área, última data "antes", primeira data "depois" e NDVI antes/depois.
+- `criterios_mudanca` é a regra de mudança por pixel (supressão de vegetação ou exposição de solo). A triagem Sentinel-2 e a confirmação CBERS usam **a mesma função**, para que "confirmar" signifique ver a mesma coisa com outro satélite.
+
+**Medição** (`confirmacao.py`):
+- Lê vermelho, verde, azul e NIR do L4 a 10 m, na mesma grade do Sentinel-2.
+- Co-registra o L4 com o Sentinel-2 limpo da mesma época e corrige o deslocamento.
+- Calibra cada banda do L4 para reflectância comparando com o Sentinel-2, **só fora da mancha** (dilatada) e só em pixel limpo. Com menos de 300 pixels de calibração, a data não é medida.
+- Mede a fração da mancha com mudança e a fração observável nas duas datas.
+
+**Decisão** (`decidir_status`, função pura):
+
+| Situação | Status |
+|---|---|
+| Sem imagem "depois" aprovada em até 12 meses | ⏳ PENDENTE |
+| Sem "antes", sem L4, < 50% da mancha observável, ou posição não verificável | ⚠️ INCONCLUSIVO |
+| Mudança em ≥ 50% da mancha | ✅ CONFIRMADO |
+| ...mas a área já era assim na mesma estação do ano anterior (D3) | ❌ NÃO CONFIRMADO (sazonal) |
+| ...e não há imagem da estação anterior para descartar efeito sazonal (D3) | ⚠️ INCONCLUSIVO |
+| Mudança em ≤ 20%: busca outra imagem depois (D4) | ❌ NÃO CONFIRMADO só se as duas ficarem ≤ 20%; se discordarem ou não houver a segunda, ⚠️ INCONCLUSIVO |
+| Entre 20% e 50% | ⚠️ INCONCLUSIVO |
+
+A prioridade final (`prioridade_final`) cai um nível quando NÃO CONFIRMADO, recebe "confirmado pelo CBERS-4A" quando CONFIRMADO, e não muda nos outros casos.
+
+**Painel** (`figura_confirmacao`): três quadros com o contorno da mancha — CBERS antes (2 m), CBERS depois (2 m, ou L4 calibrado em cores naturais), Sentinel-2 da época — e a janela, as dúvidas e a medição no rodapé. Quando não há CBERS depois, o terceiro quadro mostra o Sentinel-2 em que a mudança apareceu.
+
+**Resultado real** — triagem Sentinel-2 de 15/04 a 15/08/2025 nos 12 bairros, confirmada como se hoje fosse 31/08/2025 (`docs/cbers_confirmacao_2025.png`):
+
+| Mancha | Triagem | CBERS-4A | Janela |
+|---|---|---|---|
+| Vila Nasser, 1.500 m² | MÉDIA | ✅ CONFIRMADO, 100% (07/05 → 13/08/2025) | 9 meses (D2) |
+| Moreninhas, 1.500 m² | MÉDIA | ✅ CONFIRMADO, 93% | 4 meses |
+| Rita Vieira, 2.700 m² | MÉDIA | ⚠️ INCONCLUSIVO, 11%, sem segunda imagem depois | 12 meses (D3, D4) |
+| Coophavila II, 3.500 m² | ALTA | ⏳ PENDENTE: sem CBERS limpo depois de 21/07 | 12 meses |
+| Coophavila II, 1.200 m² | ALTA | ⏳ PENDENTE | 12 meses |
+
+No Rita Vieira, a única imagem "antes" aprovada para a região é a de 07/06/2025, com névoa, e nela a área já parece solo exposto. O CBERS não vê a mudança que o Sentinel-2 viu, mas sem uma segunda imagem depois o sistema não descarta a detecção — o que é o comportamento desejado.
+
+**Testes** (`tests/test_confirmacao_fase3.py`, 30 testes, sem rede):
+- Manchas extraídas de uma triagem sintética, com área, contorno e datas.
+- Calibração: recupera ganhos e deslocamento conhecidos, ignora a mancha e as nuvens, recusa com poucos pixels.
+- Medição: fração de mudança, fração observável, supressão e exposição.
+- Tabela de status (14 casos) e prioridade final.
+- Orquestração com avaliador e medidor falsos: CONFIRMADO, PENDENTE, D4 com uma e duas imagens depois, sazonal, imagem incerta, sem L4, e cada data avaliada e medida uma só vez.
+- Painel com e sem imagem depois.
+- 22 erros introduzidos de propósito: 21 pegos. O que escapou é equivalente (a escolha da segunda imagem depois entre várias nunca acontece, porque o controle de qualidade para ao achar duas).
+
+Suíte completa: 125 testes sem rede e 5 com rede, todos passando.
 
 ## Fontes
 
