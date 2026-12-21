@@ -1,0 +1,64 @@
+# 🛰️ Monitor de Obras por Satélite — Campo Grande/MS
+
+Painel em Streamlit que usa imagens gratuitas **Sentinel-2 L2A** (10 m/pixel, via Microsoft Planetary Computer) para encontrar indícios de obra (supressão de vegetação, solo exposto, cobertura nova) em bairros de Campo Grande/MS e priorizar vistorias.
+
+![Painel](docs/painel.png)
+
+## Como rodar
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+O painel abre em `http://localhost:8501`. Escolha o período, os bairros e clique em **Executar Análise e Gerar Relatório**. Na primeira execução, o download das cenas leva cerca de 1 a 2 minutos para 12 bairros. Depois, os resultados ficam em cache por 1 hora.
+
+Acesso à internet necessário: `planetarycomputer.microsoft.com` e `*.blob.core.windows.net` (imagens), `nominatim.openstreetmap.org` (endereços) e as CDNs do Leaflet/folium (mapa, no navegador).
+
+## Como a detecção funciona
+
+A lógica fica em [`analise_obras.py`](analise_obras.py), sem dependência do Streamlit, e os limiares estão no topo do arquivo.
+
+1. **Nuvem medida sobre o bairro**, não sobre o tile inteiro (~110 km): máscara SCL + teste de nuvem fina no azul + teste temporal de **sombra de nuvem**, com margem de 30 m.
+2. **Seleção de cenas**: descarta cenas com nuvem acima do limite no recorte, duplicatas da mesma data e cenas com **névoa/fumaça** (percentil 10 do azul). Escolhe até 4 cenas espaçadas no período.
+3. **Reflectância física** (com o offset do processing baseline ≥ 04.00) e **normalização radiométrica** entre datas por regressão linear. Isso remove efeitos globais de ângulo solar, névoa e umidade.
+4. **Critérios por pixel**, comparando a composição das cenas iniciais com **cada** cena final (a mudança precisa persistir em todas):
+   - *Supressão*: era vegetado (NDVI > 0,30), perdeu NDVI > 0,15, **terminou não vegetado** (NDVI < 0,25) e não escureceu (descarta queimadas).
+   - *Solo exposto / cobertura nova*: lote com alguma vegetação que ficou mais claro e sem vegetação. Telhados já existentes não entram.
+5. **Limpeza**: abertura morfológica 3×3 (remove faixas de borda causadas por desalinhamento sub-pixel) e área mínima de 1.000 m².
+
+### Prioridade para vistoria (recorte de ~1,7 km² por bairro)
+
+| Prioridade | Critério |
+|---|---|
+| 🔴 ALTA | área alterada ≥ 1 ha **ou** alguma mancha ≥ 3.500 m² |
+| 🟡 MÉDIA | ao menos uma mancha persistente ≥ 1.000 m² |
+| 🟢 BAIXA | nenhum indício |
+
+![Comparativo de um bairro](docs/comparativo_bairro.png)
+
+## Validação
+
+- **34 testes automatizados** com cenas sintéticas controladas: obras de vários portes; variação de ângulo solar, névoa e fumaça; telhados clareando; capim seco; queimada; nuvem; sombra; ruído; mudança transitória. Cada uma das proteções foi desligada isoladamente (teste de mutação) para confirmar que pelo menos um teste falha.
+
+  ```bash
+  pip install -r requirements-dev.txt
+  python -m pytest -q tests
+  ```
+
+- **Cenas reais dos 12 bairros**: obras sintéticas implantadas nas imagens reais (solo vermelho, solo escuro e telhado claro, com 0,64 e 2,25 ha) foram detectadas em **97,5%** da área. Mudanças presentes em uma única cena não foram marcadas.
+- **Calibração**: os limiares foram ajustados e conferidos visualmente em dois períodos, ago–dez/2026 (início das chuvas) e abr–jul/2026 (estiagem).
+
+## Limitações
+
+- Não há validação com vistorias de campo. A taxa real de acertos e de obras que escapam ainda é desconhecida.
+- Obras menores que cerca de 1.000 m², como uma casa em lote comum, ficam abaixo do que o Sentinel-2 detecta com confiança. Imagens de maior resolução (por exemplo, CBERS-4A WPM, 2 m) serviriam para confirmar e para obras pequenas.
+- No auge da estiagem, pasto e terreno baldio secando ainda podem gerar alguns falsos positivos de prioridade MÉDIA.
+- Os pontos dos bairros são coordenadas aproximadas, e cada análise cobre um recorte de ~1,2 × 1,3 km ao redor do ponto.
+
+## Fontes
+
+- Imagens: Copernicus Sentinel-2 (ESA), via [Microsoft Planetary Computer](https://planetarycomputer.microsoft.com/).
+- Endereços: © OpenStreetMap contributors (Nominatim).
