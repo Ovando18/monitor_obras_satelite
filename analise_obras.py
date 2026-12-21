@@ -15,6 +15,8 @@ Metodologia:
 """
 from __future__ import annotations
 
+import time
+
 import numpy as np
 from scipy import ndimage
 
@@ -52,6 +54,21 @@ FATOR_SOMBRA_NIR = 0.60         # sombra: NIR < 60% da mediana temporal do pixel
 FATOR_SOMBRA_RED = 0.70         # ...e vermelho < 70% (escurece todas as bandas)
 AREA_MIN_SOMBRA_PX = 30         # mancha escura contínua >= 0,3 ha
 LIMIAR_NEVOA = 0.007            # névoa: percentil 10 do azul acima do mínimo do período + isto
+
+
+def com_tentativas(funcao, tentativas: int = 3, espera_inicial: float = 3.0, dormir=time.sleep):
+    """
+    Executa funcao() com novas tentativas e espera crescente (3 s, 6 s, ...). Serviços públicos
+    como o Planetary Computer às vezes respondem "Service is unavailable" por alguns segundos.
+    Se todas as tentativas falharem, a última exceção é repassada.
+    """
+    for i in range(tentativas):
+        try:
+            return funcao()
+        except Exception:
+            if i == tentativas - 1:
+                raise
+            dormir(espera_inicial * (2 ** i))
 
 
 def reflectancia(dn: np.ndarray, processing_baseline: str | None) -> np.ndarray:

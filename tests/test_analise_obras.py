@@ -341,3 +341,30 @@ def test_queimada_nao_vira_obra():
     cenas = _implantar(_serie(), QUEIMADA, 15, 5, 25, desde=2)
     r = ao.analisar_alteracao_obras(cenas)
     assert r["prioridade"] == "BAIXA", r
+
+
+# ------------------------------------------------------ novas tentativas ---
+def test_com_tentativas_recupera_falha_temporaria():
+    chamadas, esperas = [], []
+
+    def instavel():
+        chamadas.append(1)
+        if len(chamadas) < 3:
+            raise RuntimeError('{"error":"Service is unavailable."}')
+        return "ok"
+
+    assert ao.com_tentativas(instavel, tentativas=3, espera_inicial=3, dormir=esperas.append) == "ok"
+    assert len(chamadas) == 3
+    assert esperas == [3, 6]
+
+
+def test_com_tentativas_repassa_erro_persistente():
+    chamadas = []
+
+    def sempre_falha():
+        chamadas.append(1)
+        raise RuntimeError("fora do ar")
+
+    with pytest.raises(RuntimeError, match="fora do ar"):
+        ao.com_tentativas(sempre_falha, tentativas=3, dormir=lambda s: None)
+    assert len(chamadas) == 3

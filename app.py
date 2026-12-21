@@ -66,6 +66,13 @@ def obter_endereco_completo(lat: float, lon: float) -> str:
 
 @st.cache_data(ttl=3600, show_spinner=False, max_entries=64)
 def carregar_cenas_limpas(lat: float, lon: float, data_inicio: str, data_fim: str, max_nuvem_local: int = 10):
+    """Versão com cache e novas tentativas (falhas temporárias do serviço não ficam em cache)."""
+    return ao.com_tentativas(
+        lambda: _carregar_cenas_limpas(lat, lon, data_inicio, data_fim, max_nuvem_local)
+    )
+
+
+def _carregar_cenas_limpas(lat: float, lon: float, data_inicio: str, data_fim: str, max_nuvem_local: int = 10):
     """
     Consulta Sentinel-2 L2A (Microsoft Planetary Computer), baixa o recorte do bairro de TODAS as
     cenas candidatas (bandas B02, B03, B04, B08 e SCL) e mantém apenas as que estão limpas SOBRE
@@ -260,7 +267,10 @@ def executar_analise(bairros, data_inicio, data_fim, max_nuvens) -> dict:
             plt.close(fig)
             figuras[bairro] = buf.getvalue()
         except Exception as e:
-            erros.append(f"Erro ao processar {bairro}: {e}")
+            erros.append(
+                f"Erro ao processar **{bairro}** (3 tentativas): {e}. Se for indisponibilidade do "
+                "Planetary Computer, tente executar de novo em alguns minutos."
+            )
     barra.progress(1.0, text="Concluído!")
 
     df_total = pd.DataFrame(resultados)
