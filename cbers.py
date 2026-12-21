@@ -38,7 +38,8 @@ BANDAS_L4 = {"pan": "BAND0", "blue": "BAND1", "green": "BAND2", "red": "BAND3", 
 RESOLUCAO_NATIVA = {"fusionado": 2.0, "pan": 2.0, "blue": 8.0, "green": 8.0, "red": 8.0, "nir": 8.0}
 
 EPSG_SAIDA = 31981        # SIRGAS 2000 / UTM 21S, igual ao app
-MARGEM_M = 100.0          # margem em volta da mancha ao buscar cenas (plano, seção 3)
+MARGEM_M = 100.0
+GRADE_BASE_M = 40.0       # bordas das grades em múltiplos de 40 m (comum a 2, 8 e 10 m)          # margem em volta da mancha ao buscar cenas (plano, seção 3)
 NODATA_ORIGEM = 0         # 0 = fora da cena nos dois produtos
 
 # GDAL lendo arquivos remotos: não listar diretórios e só baixar os blocos necessários
@@ -94,14 +95,18 @@ def bbox_com_margem(bbox: tuple[float, float, float, float], margem_m: float = M
 
 def grade_saida(bbox, resolucao: float, epsg: int = EPSG_SAIDA):
     """
-    Grade de saída alinhada a múltiplos da resolução (recortes de datas diferentes caem nos
-    mesmos pixels). Retorna (transform, largura, altura).
+    Grade de saída com bordas em múltiplos de 40 m (GRADE_BASE_M): recortes de datas
+    diferentes caem nos mesmos pixels, e as grades de 2, 8 e 10 m do mesmo bbox têm a mesma
+    origem (1 pixel de 10 m = 5×5 pixels de 2 m). Retorna (transform, largura, altura).
     """
+    passo = GRADE_BASE_M
+    if (passo / resolucao) % 1:
+        raise ValueError(f"resolução {resolucao} m não divide {passo} m")
     xmin, ymin, xmax, ymax = transform_bounds("EPSG:4326", f"EPSG:{epsg}", *bbox, densify_pts=21)
-    xmin = math.floor(xmin / resolucao) * resolucao
-    ymin = math.floor(ymin / resolucao) * resolucao
-    xmax = math.ceil(xmax / resolucao) * resolucao
-    ymax = math.ceil(ymax / resolucao) * resolucao
+    xmin = math.floor(xmin / passo) * passo
+    ymin = math.floor(ymin / passo) * passo
+    xmax = math.ceil(xmax / passo) * passo
+    ymax = math.ceil(ymax / passo) * passo
     largura = int(round((xmax - xmin) / resolucao))
     altura = int(round((ymax - ymin) / resolucao))
     return Affine(resolucao, 0.0, xmin, 0.0, -resolucao, ymax), largura, altura
@@ -187,7 +192,10 @@ def buscar_aquisicoes(bbox, inicio: str, fim: str, margem_m: float = MARGEM_M,
 
 # ------------------------------------------------------------------ leitura --
 def _chave_cache(href: str, bbox, resolucao: float, epsg: int, metodo: str) -> str:
-    texto = f"{href}|{','.join(f'{v:.6f}' for v in bbox)}|{resolucao}|{epsg}|{metodo}"
+    # a grade entra na chave: se a regra da grade mudar, o cache antigo não é reaproveitado
+    transform, largura, altura = grade_saida(bbox, resolucao, epsg)
+    grade = f"{tuple(transform)[:6]}|{largura}x{altura}"
+    texto = f"{href}|{','.join(f'{v:.6f}' for v in bbox)}|{resolucao}|{epsg}|{metodo}|{grade}"
     return hashlib.sha1(texto.encode()).hexdigest()
 
 
@@ -276,3 +284,57 @@ def rgb_visual(recorte: Recorte, p_baixo: float = 2, p_alto: float = 98) -> np.n
     lo, hi = np.percentile(validos, (p_baixo, p_alto))
     saida = np.clip((rgb - lo) / max(hi - lo, 1e-6), 0, 1)
     return np.nan_to_num(saida, nan=0.0).astype(np.float32)
+
+
+# ------------------------------------------------- referência Sentinel-2 --
+@dataclass
+class ReferenciaS2:
+    """Sentinel-2 L2A limpo de data próxima, na grade de 10 m do bbox (B04, B03, B02)."""
+    dados: np.ndarray          # (3, linhas, colunas), reflectância de superfície
+    data: date
+    transform: Affine
+    valido: np.ndarray | None = None   # pixels sem nuvem/sombra (mesma máscara da triagem)
+
+
+def ler_referencia_s2(bbox, data_alvo: date, max_dias: int = 20, min_limpo: float = 0.90,
+                      max_cenas: int = 6, dormir=None) -> ReferenciaS2 | None:
+    """
+    Sentinel-2 mais próximo de `data_alvo` (até `max_dias`) com pelo menos `min_limpo` do
+    bbox sem nuvem/sombra (SCL + teste de manchas claras no azul, como na triagem). Serve de referência para verificar nuvens e medir o
+    deslocamento do CBERS. Retorna None se não houver cena limpa.
+    """
+    from datetime import timedelta
+
+    import planetary_computer
+    import stackstac
+    from pystac_client import Client
+
+    transform, largura, altura = grade_saida(bbox, 10.0)
+    limites = (transform.c, transform.f - altura * 10.0, transform.c + largura * 10.0, transform.f)
+    ini, fim = data_alvo - timedelta(days=max_dias), data_alvo + timedelta(days=max_dias)
+
+    def buscar():
+        cat = Client.open("https://planetarycomputer.microsoft.com/api/stac/v1",
+                          modifier=planetary_computer.sign_inplace)
+        return list(cat.search(collections=["sentinel-2-l2a"], bbox=list(bbox),
+                               datetime=f"{ini}/{fim}", query={"eo:cloud_cover": {"lt": 60}}).items())
+
+    extras = {} if dormir is None else {"dormir": dormir}
+    items = ao.com_tentativas(buscar, **extras)
+    items.sort(key=lambda it: abs((it.datetime.date() - data_alvo).days))
+    for it in items[:max_cenas]:
+        def ler(it=it):
+            return stackstac.stack(
+                [it], assets=["B04", "B03", "B02", "SCL"], bounds=limites, epsg=EPSG_SAIDA,
+                resolution=10, rescale=False, dtype="float32", fill_value=np.float32(np.nan),
+                snap_bounds=False,
+            ).compute().values[0]
+        arr = ao.com_tentativas(ler, **extras)
+        if arr.shape[1:] != (altura, largura):
+            raise RuntimeError(f"grade do Sentinel-2 {arr.shape[1:]} difere da esperada {(altura, largura)}")
+        pb = it.properties.get("s2:processing_baseline")
+        refl = ao.reflectancia(arr[:3], pb)
+        valido = ao.mascara_valida(arr[3], refl[2])
+        if valido.mean() >= min_limpo:
+            return ReferenciaS2(refl, it.datetime.date(), transform, valido)
+    return None

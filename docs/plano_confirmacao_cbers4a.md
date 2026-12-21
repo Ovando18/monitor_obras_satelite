@@ -127,7 +127,7 @@ Regras de prioridade:
 | Fase | Entrega | Critério de pronto |
 |---|---|---|
 | 1 ✅ | `cbers.py`: busca por contorno, leitura de recortes (fusionado e L4), cache e retentativas | Testes de leitura com recortes gravados |
-| 2 | Regra da janela (D1–D5) e controle de qualidade | Testes unitários da janela e da qualidade |
+| 2 ✅ | Regra da janela (D1–D5) e controle de qualidade | Testes unitários da janela e da qualidade |
 | 3 | Medição, classificação e painel visual | Testes de status |
 | 4 | Validação real em 2025 | Taxa de confirmação medida e limiares ajustados |
 | 5 | Integração no app e no relatório | Teste de ponta a ponta no navegador sem erros |
@@ -147,6 +147,56 @@ Regras de prioridade:
   - Cobrem a posição geográfica (um alvo conhecido cai no pixel certo, com erro de até 12 m) e o alinhamento entre L4 e fusionado.
   - Também cobrem bordas de cena, cache, falhas temporárias e erros de programação.
   - Introduzi 8 erros de propósito no módulo, um de cada vez, e cada um quebrou pelo menos um teste.
+
+### Fase 2 — concluída em 21/12/2026
+
+Novo módulo `confirmacao.py`:
+
+- **`resolver_janela`:** aplica os degraus 4 → 6 → 9 → 12 meses à mancha e para no primeiro que resolve.
+  - Nunca passa de 12 meses, e o "depois" nunca passa de hoje.
+  - Cenas entre a última data Sentinel-2 "antes" e a primeira "depois" são ignoradas, porque não se sabe de que lado da mudança estão.
+  - **D2** e **D3** vêm da triagem (`duvidas_da_triagem`). **D1** e **D5** surgem conforme há ou não cena aprovada. **D4** entra de fora, na Fase 3.
+  - O controle de qualidade de cada aquisição roda só quando necessário e uma vez por aquisição. Vai da mais recente para a mais antiga.
+  - O resultado registra a janela usada, as dúvidas, as que ficaram sem resposta e o histórico por degrau.
+- **`avaliar_qualidade`:** devolve "aprovada", "incerta" (posição não verificável ou sem Sentinel-2 limpo; pode ser usada, mas leva a INCONCLUSIVO) ou "reprovada".
+- **`criar_avaliador`:** liga tudo aos dados reais.
+  - Lê um contexto de ~1,2 km do fusionado; quando não há fusionado, usa o vermelho, verde e azul do L4 a 10 m.
+  - Busca o Sentinel-2 limpo em até 20 dias (`cbers.ler_referencia_s2`), com a mesma máscara de nuvem da triagem.
+  - Mede as frações só na mancha mais a margem de 100 m.
+
+**O que os dados reais mostraram** (79 recortes fusionados de 2025 a jan/2026 nos 12 bairros, comparados com o Sentinel-2 da data mais próxima):
+
+| Achado | Consequência no controle de qualidade |
+|---|---|
+| O contorno do fusionado no catálogo é um retângulo aproximado: em 11/04, 12/06 e 13/07/2025 ele "cobre" vários bairros, mas o recorte vem 100% sem dado | Teste de sem dado na região (≤ 5%), além do teste de contorno |
+| CBERS deslocado tipicamente 7–10 m em relação ao Sentinel-2, com padrão por data (ex.: ~8,5 m para oeste em 07/05 e 08/07/2025) | Correção só acima de 10 m. Medida pouco confiável (pico fraco, valor > 40 m ou metades norte e sul discordando > 10 m) → "incerta" |
+| 07/06/2025 tem névoa na cena toda; 13/09/2025 tem cúmulos com sombras; 15/01/2026 tem uma nuvem grande sobre as Moreninhas | Nuvem e sombra por comparação com o Sentinel-2: o CBERS é previsto pela mediana por faixa de brilho do Sentinel-2, e o resíduo acima de 0,35 (nuvem) ou abaixo de −0,30 (sombra), em unidades da faixa P10–P90 do CBERS, em manchas ≥ 1.000 m², é nuvem ou sombra. Reprovado se nuvem + sombra > 10% da região |
+| Telhados cerâmicos e galpões claros parecem mais claros no CBERS | Manchas < 1.000 m² não contam, e os pixels mais extremos do Sentinel-2 não são julgados. Sobra 1–4% de falso alarme em áreas industriais, sempre para o lado conservador |
+| O Sentinel-2 de referência às vezes tem nuvem fina que a SCL não marca (Jardim dos Estados, 12/01/2026) | A referência usa a máscara da triagem e os pixels encobertos ficam fora da comparação. Referência encoberta na região → "incerta" |
+| A relação azul/vermelho não separa a cena com névoa das limpas | O teste de "cor anômala" foi descartado. A cor do fusionado continua só para visualização; a medição (Fase 3) usa o L4 |
+
+**Resultado nas 79 cenas:**
+- 07/05 e 08/07/2025: aprovadas nos 12 bairros.
+- 07/06/2025: reprovada nos 12.
+- 13/09/2025: reprovada em 9 de 9.
+- 15/01/2026: aprovada em 10 de 12; reprovadas Moreninhas (nuvem) e Santo Amaro (borda).
+- Cenas vazias: todas reprovadas.
+
+As grades de saída passam a ter bordas em múltiplos de 40 m, para que 2, 8 e 10 m tenham a mesma origem (1 pixel de 10 m = 5×5 pixels de 2 m). A chave do cache inclui a grade.
+
+**Testes** (`tests/test_confirmacao.py`, 41 testes, sem rede):
+- Regra da janela, com os limites de 12 meses e de hoje.
+- Seis casos reais gravados em `tests/fixtures/qualidade` (508 KB): limpa, cúmulos, nuvem grande, névoa, só sombras e referência nublada.
+- Co-registro, com deslocamento conhecido e correção.
+- Borda, referência encoberta e posição não verificável.
+- 15 erros introduzidos de propósito no módulo, todos pegos.
+
+Com `CBERS_REDE=1`, um teste real reproduz a janela retroativa na Vila Nasser:
+- Uma mancha simulada em junho/2025 resolve com 6 meses (D1).
+- Antes: 07/05/2025. Depois: 13/08/2025 (só L4).
+- A cena de 13/09/2025 é pulada por ter 46% de nuvem.
+
+Para uma mancha de hoje, a janela vai a 12 meses e fica **pendente** com o "antes" de 15/01/2026.
 
 ## Fontes
 
