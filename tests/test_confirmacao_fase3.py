@@ -174,7 +174,14 @@ def test_medir_mudanca_fracao_e_observado():
     (dict(tem_antes=True, tem_depois=True, fracao=0.1), "INCONCLUSIVO", "desempatar"),
     (dict(tem_antes=True, tem_depois=True, fracao=0.1, fracao_segunda=0.15), "NÃO CONFIRMADO", "duas imagens"),
     (dict(tem_antes=True, tem_depois=True, fracao=0.2, fracao_segunda=0.2), "NÃO CONFIRMADO", ""),
-    (dict(tem_antes=True, tem_depois=True, fracao=0.1, fracao_segunda=0.7), "INCONCLUSIVO", "discordam"),
+    (dict(tem_antes=True, tem_depois=True, fracao=0.1, fracao_segunda=0.7), "NÃO CONFIRMADO", "temporária"),
+    (dict(tem_antes=True, tem_depois=True, fracao=0.1, fracao_segunda=0.35), "INCONCLUSIVO", "discordam"),
+    # teste sazonal do Sentinel-2 decide sozinho, até sem imagem CBERS
+    (dict(tem_antes=True, tem_depois=False, fracao=None, sazonal_s2=0.1, data_sazonal_s2=date(2024, 7, 21)),
+     "NÃO CONFIRMADO", "21/07/2024"),
+    (dict(tem_antes=True, tem_depois=True, fracao=0.9, sazonal_s2=0.2), "NÃO CONFIRMADO", "sazonal"),
+    (dict(tem_antes=True, tem_depois=True, fracao=0.9, sazonal_s2=0.25), "CONFIRMADO", ""),
+    (dict(tem_antes=True, tem_depois=False, fracao=None, sazonal_s2=0.9), "PENDENTE", ""),
     (dict(tem_antes=True, tem_depois=True, fracao=0.35), "INCONCLUSIVO", "35%"),
 ])
 def test_decidir_status(kw, status, trecho):
@@ -234,7 +241,12 @@ class Mundo:
         return {"red": red, "green": red, "blue": red * 0.8, "nir": nir}, np.ones((h, w), bool)
 
 
+def sem_s2(*a):
+    raise LookupError("sem cena Sentinel-2 (teste)")
+
+
 def _confirmar(m, aqs, mundo, **kw):
+    kw.setdefault("leitor_sazonal", sem_s2)
     return cf.confirmar(m, FIM, HOJE, aquisicoes=aqs, avaliador=mundo.avaliar, medidor=mundo.medir,
                         leitor_referencia=lambda b, d: None, **kw)
 
@@ -254,7 +266,8 @@ def test_pendente_sem_imagem_depois_mostra_s2_da_mudanca():
     vistos = []
     m = _mancha()
     c = cf.confirmar(m, FIM, HOJE, aquisicoes=[_aq(date(2026, 1, 15))], avaliador=Mundo({}).avaliar,
-                     medidor=Mundo({}).medir, leitor_referencia=lambda b, d: vistos.append(d))
+                     medidor=Mundo({}).medir, leitor_referencia=lambda b, d: vistos.append(d),
+                     leitor_sazonal=sem_s2)
     assert c.status == "PENDENTE" and c.janela.meses == 12 and c.fracao_mudanca is None
     assert vistos == [m.primeira_depois]
     assert c.linha_relatorio()["Dúvida"] == "D1"
@@ -273,12 +286,13 @@ def test_nao_confirmado_exige_duas_imagens_depois():
     assert c.status == "NÃO CONFIRMADO" and c.segunda_depois.data == date(2026, 11, 15)
     assert c.janela.depois.data == date(2026, 12, 10) and c.fracao_segunda == pytest.approx(0.05, abs=0.05)
 
-    # com várias outras imagens depois, desempata a mais recente delas (01/12, não 15/11)
+    # o CBERS viu a mudança em 01/12, mas em 10/12 a área voltou ao que era: temporária
     aqs.append(_aq(date(2026, 12, 1)))
     mundo = Mundo({date(2026, 9, 20): 0.0, date(2026, 11, 15): 0.05, date(2026, 12, 1): 0.6,
                    date(2026, 12, 10): 0.1})
     c = _confirmar(_mancha(), aqs, mundo)
-    assert c.segunda_depois.data == date(2026, 12, 1) and c.status == "INCONCLUSIVO" and "discordam" in c.motivo
+    assert c.segunda_depois.data == date(2026, 12, 1) and c.status == "NÃO CONFIRMADO"
+    assert "temporária" in c.motivo
 
 
 def test_sazonal_nao_confirmado():
@@ -294,7 +308,7 @@ def test_sazonal_nao_confirmado():
     c = cf.confirmar(m, date(2026, 9, 20), HOJE, aquisicoes=aqs, avaliador=mundo.avaliar,
                      medidor=lambda aq, q: (cf.Medicao(aq.data, *bandas(0.9)) if aq.data != date(2026, 7, 25)
                                             else cf.Medicao(aq.data, *bandas(0.0))),
-                     leitor_referencia=lambda b, d: None)
+                     leitor_referencia=lambda b, d: None, leitor_sazonal=sem_s2)
     assert "D3" in c.janela.duvidas and c.janela.referencia_sazonal.data == date(2025, 10, 10)
     assert c.fracao_sazonal == pytest.approx(0.0) and c.status == "NÃO CONFIRMADO"
     assert "sazonal" in c.motivo
@@ -375,3 +389,97 @@ def test_figura_confirmacao_gera_tres_paineis(com_depois):
     assert st in fig.texts[0].get_text() or st in fig._suptitle.get_text()
     import matplotlib.pyplot as plt
     plt.close(fig)
+
+
+# ================================================ sazonal (Sentinel-2) ==
+class ArquivoS2:
+    """Leitor Sentinel-2 falso: fração de solo exposto na mancha por data (None = sem cena)."""
+
+    def __init__(self, solo: dict, nuvem: dict | None = None):
+        self.solo, self.nuvem, self.pedidos = solo, nuvem or {}, []
+
+    def __call__(self, contexto, data, max_dias, min_limpo):
+        self.pedidos.append((data, max_dias))
+        perto = [d for d in self.solo if abs((d - data).days) <= max_dias]
+        if not perto:
+            raise LookupError("sem cena")
+        d = min(perto, key=lambda x: abs((x - data).days))
+        transform, w, h = cbers.grade_saida(contexto, 10.0)
+        mask = cf.mascara_da_mancha(_mancha(), transform, (h, w))
+        red, nir = np.full((h, w), 0.04), np.full((h, w), 0.40)
+        idx = np.argwhere(mask)
+        for i, j in idx[:int(round(self.solo[d] * len(idx)))]:
+            red[i, j], nir[i, j] = 0.15, 0.18
+        dados = np.stack([red, red, red * 0.8, nir]).astype(np.float32)
+        valido = np.ones((h, w), bool)
+        if self.nuvem.get(d):
+            valido[mask] = False
+        return cbers.ReferenciaS2(dados, d, transform, valido)
+
+
+DEPOIS = date(2026, 10, 20)
+
+
+def test_sazonal_s2_lote_que_ja_era_assim():
+    # agora 90% solo; há um ano (±dias) já era 85% solo: mudança ano anterior → agora ≈ 5%
+    arq = ArquivoS2({DEPOIS: 0.9, date(2025, 10, 12): 0.85, date(2024, 10, 25): 0.0})
+    f, d = cf.medir_sazonal_s2(_mancha(), cf.contexto_da_mancha(_mancha()), arq)
+    assert f <= 0.1 and d == date(2025, 10, 12)
+    assert arq.pedidos[0] == (DEPOIS, 3)                         # a cena "depois" é a da triagem
+
+
+def test_sazonal_s2_usa_o_menor_entre_os_dois_anos():
+    arq = ArquivoS2({DEPOIS: 0.9, date(2025, 10, 20): 0.0, date(2024, 10, 20): 0.9})
+    f, d = cf.medir_sazonal_s2(_mancha(), cf.contexto_da_mancha(_mancha()), arq)
+    assert f == pytest.approx(0.0, abs=0.05) and d == date(2024, 10, 20)
+
+
+def test_sazonal_s2_obra_nova_nao_e_sazonal():
+    arq = ArquivoS2({DEPOIS: 0.9, date(2025, 10, 20): 0.0, date(2024, 10, 20): 0.0})
+    f, _ = cf.medir_sazonal_s2(_mancha(), cf.contexto_da_mancha(_mancha()), arq)
+    assert f == pytest.approx(0.9, abs=0.05)
+
+
+def test_sazonal_s2_sem_cena_ou_nublado_nao_opina():
+    ctx = cf.contexto_da_mancha(_mancha())
+    assert cf.medir_sazonal_s2(_mancha(), ctx, ArquivoS2({})) == (None, None)
+    assert cf.medir_sazonal_s2(_mancha(), ctx, ArquivoS2({DEPOIS: 0.9})) == (None, None)
+    # cena do ano anterior fora da tolerância de 25 dias
+    assert cf.medir_sazonal_s2(_mancha(), ctx, ArquivoS2({DEPOIS: 0.9, date(2025, 9, 1): 0.9})) == (None, None)
+    # cena do ano anterior com a mancha encoberta
+    nub = ArquivoS2({DEPOIS: 0.9, date(2025, 10, 20): 0.9}, nuvem={date(2025, 10, 20): True})
+    assert cf.medir_sazonal_s2(_mancha(), ctx, nub) == (None, None)
+
+
+def test_confirmar_sazonal_decide_mesmo_sem_cbers_depois():
+    arq = ArquivoS2({DEPOIS: 0.9, date(2025, 10, 20): 0.9})
+    c = _confirmar(_mancha(), [_aq(date(2026, 9, 20))], Mundo({date(2026, 9, 20): 0.0}), leitor_sazonal=arq)
+    assert c.status == "NÃO CONFIRMADO" and "sazonal" in c.motivo and "20/10/2025" in c.motivo
+    assert c.linha_relatorio()["Mudança vs. ano anterior (S2, %)"] == 0
+    assert cf.prioridade_final("ALTA (Crítica)", c.status)[0] == "MÉDIA"
+
+
+def test_confirmar_obra_nova_segue_confirmada():
+    arq = ArquivoS2({DEPOIS: 0.9, date(2025, 10, 20): 0.0, date(2024, 10, 20): 0.0})
+    aqs = [_aq(date(2026, 9, 20)), _aq(date(2026, 11, 15))]
+    c = _confirmar(_mancha(), aqs, Mundo({date(2026, 9, 20): 0.0, date(2026, 11, 15): 0.9}), leitor_sazonal=arq)
+    assert c.status == "CONFIRMADO" and c.fracao_sazonal_s2 == pytest.approx(0.9, abs=0.05)
+
+
+# ================================================== rede (Fase 4, real) ==
+@pytest.mark.skipif(__import__("os").environ.get("CBERS_REDE") != "1",
+                    reason="defina CBERS_REDE=1 para testar contra o Planetary Computer")
+def test_sazonal_s2_real_lote_da_vila_nasser_e_obra_de_moreninhas():
+    """Validação de 2025: o lote da Vila Nasser fica marrom toda estiagem; Moreninhas é obra."""
+    from shapely import wkt
+    vila = cf.Mancha((-54.62091, -20.409718, -54.620521, -20.409352), 1500, date(2025, 6, 11), date(2025, 7, 21),
+                     0.74, 0.21, "Vila Nasser", wkt.loads(
+                         "POLYGON ((748280 7741420, 748280 7741410, 748270 7741410, 748270 7741380, "
+                         "748310 7741380, 748310 7741420, 748280 7741420))"))
+    obra = cf.Mancha((-54.594505, -20.549052, -54.594211, -20.548596), 1500, date(2025, 5, 17), date(2025, 5, 24),
+                     0.49, 0.18, "Moreninhas", wkt.loads(
+                         "POLYGON ((750800 7725960, 750800 7725910, 750830 7725910, 750830 7725960, 750800 7725960))"))
+    f, d = cf.medir_sazonal_s2(vila, cf.contexto_da_mancha(vila))
+    assert f is not None and f <= cf.LIMIAR_NAO_CONFIRMA and d.year in (2023, 2024)
+    f, _ = cf.medir_sazonal_s2(obra, cf.contexto_da_mancha(obra))
+    assert f is not None and f >= cf.LIMIAR_CONFIRMA

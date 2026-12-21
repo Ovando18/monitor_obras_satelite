@@ -558,7 +558,13 @@ def criar_avaliador(mancha: Mancha, contexto_m: float = CONTEXTO_M, cache_dir=No
 LIMIAR_CONFIRMA = 0.50          # mudança CBERS em ≥ 50% da mancha → CONFIRMADO
 LIMIAR_NAO_CONFIRMA = 0.20      # ≤ 20% → CBERS não vê a mudança
 MIN_OBSERVADO = 0.50            # pelo menos metade da mancha observável nas duas datas
-MIN_PIXELS_CALIBRACAO = 300     # pixels limpos fora da mancha para calibrar o L4 contra o S2
+MIN_PIXELS_CALIBRACAO = 300
+# Fase 4: teste sazonal com o arquivo Sentinel-2. Na validação de 2025, a maioria das manchas
+# da estiagem era lote roçado, queimado ou seco que já tinha o mesmo aspecto na mesma época
+# de um ou dois anos antes (e voltava a ficar verde nas chuvas).
+ANOS_SAZONAIS = (1, 2)
+TOLERANCIA_SAZONAL_S2_DIAS = 25
+MIN_LIMPO_SAZONAL = 0.60     # pixels limpos fora da mancha para calibrar o L4 contra o S2
 
 STATUS_ICONE = {"CONFIRMADO": "✅", "NÃO CONFIRMADO": "❌", "INCONCLUSIVO": "⚠️", "PENDENTE": "⏳"}
 
@@ -645,9 +651,19 @@ def medir_mudanca(antes: Medicao, depois: Medicao, mascara: np.ndarray) -> tuple
 def decidir_status(tem_antes: bool, tem_depois: bool, fracao: float | None,
                    fracao_observada: float = 1.0, incerta: bool = False,
                    d3_pendente: bool = False, fracao_sazonal: float | None = None,
-                   fracao_segunda: float | None = None, motivo_sem_medida: str = "") -> tuple[str, str]:
-    """Status e motivo (docs/plano_confirmacao_cbers4a.md, seção 5). Função pura."""
+                   fracao_segunda: float | None = None, motivo_sem_medida: str = "",
+                   sazonal_s2: float | None = None, data_sazonal_s2: date | None = None) -> tuple[str, str]:
+    """
+    Status e motivo (docs/plano_confirmacao_cbers4a.md, seção 5). Função pura.
+    `fracao_segunda` é a medição numa imagem "depois" MAIS ANTIGA que a principal.
+    `sazonal_s2`: mudança na mancha entre a mesma época de um ou dois anos antes e agora,
+    no Sentinel-2 (≤ 20% = a área já era assim: efeito sazonal, decide sozinho).
+    """
     pct = lambda x: f"{x:.0%}"  # noqa: E731
+    if sazonal_s2 is not None and sazonal_s2 <= LIMIAR_NAO_CONFIRMA:
+        quando = f" ({data_sazonal_s2:%d/%m/%Y})" if data_sazonal_s2 else ""
+        return "NÃO CONFIRMADO", (f"efeito sazonal: na mesma época de um ano anterior{quando} o "
+                                  "Sentinel-2 já mostrava a área com esse aspecto (roçada, queimada ou seca)")
     if not tem_depois:
         return "PENDENTE", "ainda não há imagem CBERS-4A limpa depois da mudança (até 12 meses)"
     if not tem_antes:
@@ -671,6 +687,10 @@ def decidir_status(tem_antes: bool, tem_depois: bool, fracao: float | None,
         if fracao_segunda is None:
             return "INCONCLUSIVO", (f"o CBERS-4A vê mudança em só {pct(fracao)} da mancha e não há "
                                     "outra imagem depois para desempatar com o Sentinel-2")
+        if fracao_segunda >= LIMIAR_CONFIRMA:
+            return "NÃO CONFIRMADO", (f"mudança temporária: o CBERS-4A viu a mudança antes ({pct(fracao_segunda)} "
+                                      f"da mancha), mas na imagem mais recente a área voltou ao que era "
+                                      f"({pct(fracao)}); obra não desfaz")
         if fracao_segunda <= LIMIAR_NAO_CONFIRMA:
             return "NÃO CONFIRMADO", ("duas imagens CBERS-4A depois da data não mostram a mudança "
                                       f"({pct(fracao)} e {pct(fracao_segunda)} da mancha)")
@@ -712,6 +732,8 @@ class Confirmacao:
     mascara: np.ndarray | None = None                  # mancha na grade de 10 m do contexto
     transform: Affine | None = None
     referencia_depois: cbers.ReferenciaS2 | None = None   # Sentinel-2 mostrado no painel
+    fracao_sazonal_s2: float | None = None
+    data_sazonal_s2: date | None = None
 
     @property
     def icone(self) -> str:
@@ -728,6 +750,8 @@ class Confirmacao:
             "Janela (meses)": self.janela.meses,
             "Dúvida": ", ".join(self.janela.duvidas),
             "Mudança CBERS (%)": None if self.fracao_mudanca is None else round(100 * self.fracao_mudanca),
+            "Mudança vs. ano anterior (S2, %)": (None if self.fracao_sazonal_s2 is None
+                                                 else round(100 * self.fracao_sazonal_s2)),
         }
 
 
@@ -739,8 +763,45 @@ def medir_aquisicao(aq: cbers.Aquisicao, q: Qualidade, contexto, excluir, cache_
     return calibrar_l4(l4, q.referencia, q.mascara_suja, excluir, data=aq.data)
 
 
+def medicao_s2(ref: cbers.ReferenciaS2) -> Medicao:
+    d = ref.dados
+    valido = ref.valido if ref.valido is not None else np.isfinite(d).all(axis=0)
+    return Medicao(ref.data, {"red": d[0], "green": d[1], "blue": d[2], "nir": d[3]}, valido, ref.transform)
+
+
+def _ler_s2_padrao(contexto, data, max_dias, min_limpo):
+    return cbers.ler_referencia_s2(contexto, data, max_dias=max_dias, min_limpo=min_limpo)
+
+
+def medir_sazonal_s2(mancha: Mancha, contexto, leitor=None) -> tuple[float | None, date | None]:
+    """
+    Mudança na mancha entre a mesma época de 1 e 2 anos antes e a primeira data "depois",
+    no Sentinel-2. Devolve a MENOR delas e a data da cena usada; (None, None) sem cenas.
+    `leitor(contexto, data, max_dias, min_limpo) -> ReferenciaS2` (lança erro se não houver).
+    """
+    leitor = leitor or _ler_s2_padrao
+    try:
+        depois = leitor(contexto, mancha.primeira_depois, 3, MIN_LIMPO_SAZONAL)
+    except Exception:  # noqa: BLE001 - sem cena, o teste sazonal simplesmente não opina
+        return None, None
+    mascara = mascara_da_mancha(mancha, depois.transform, depois.dados.shape[1:])
+    melhor = (None, None)
+    for anos in ANOS_SAZONAIS:
+        alvo = mancha.primeira_depois - timedelta(days=round(365.25 * anos))
+        try:
+            ant = leitor(contexto, alvo, TOLERANCIA_SAZONAL_S2_DIAS, MIN_LIMPO_SAZONAL)
+        except Exception:  # noqa: BLE001
+            continue
+        if ant.dados.shape != depois.dados.shape:
+            continue
+        f, obs = medir_mudanca(medicao_s2(ant), medicao_s2(depois), mascara)
+        if obs >= MIN_OBSERVADO and (melhor[0] is None or f < melhor[0]):
+            melhor = (f, ant.data)
+    return melhor
+
+
 def confirmar(mancha: Mancha, fim: date, hoje: date, aquisicoes=None, avaliador=None,
-              medidor=None, cache_dir=None, leitor_referencia=None) -> Confirmacao:
+              medidor=None, cache_dir=None, leitor_referencia=None, leitor_sazonal=None) -> Confirmacao:
     """
     Confirmação completa de uma mancha: regra da janela, medição antes/depois e status.
     `avaliador(aq) -> Qualidade` e `medidor(aq, qualidade) -> Medicao | None` podem ser
@@ -750,6 +811,8 @@ def confirmar(mancha: Mancha, fim: date, hoje: date, aquisicoes=None, avaliador=
     transform, largura, altura = cbers.grade_saida(contexto, 10.0)
     mascara = mascara_da_mancha(mancha, transform, (altura, largura))
     excluir = ndi.binary_dilation(mascara, iterations=3)
+    saz_s2, data_saz = medir_sazonal_s2(mancha, contexto, leitor_sazonal)
+    saz = {"sazonal_s2": saz_s2, "data_sazonal_s2": data_saz}
     if aquisicoes is None:
         fim_ef = min(fim, hoje)
         aquisicoes = cbers.buscar_aquisicoes(mancha.bbox, subtrair_meses(fim_ef, MAX_MESES).isoformat(),
@@ -771,7 +834,8 @@ def confirmar(mancha: Mancha, fim: date, hoje: date, aquisicoes=None, avaliador=
         return cache_m[c.aquisicao.chave]
 
     r = resolver_janela(mancha, aquisicoes, fim, hoje, avaliar)
-    conf = Confirmacao("PENDENTE", "", r, mascara=mascara, transform=transform)
+    conf = Confirmacao("PENDENTE", "", r, mascara=mascara, transform=transform,
+                       fracao_sazonal_s2=saz_s2, data_sazonal_s2=data_saz)
 
     def fechar(status, motivo):
         conf.status, conf.motivo = status, motivo
@@ -787,11 +851,12 @@ def confirmar(mancha: Mancha, fim: date, hoje: date, aquisicoes=None, avaliador=
         return conf
 
     if r.depois is None or r.antes is None:
-        return fechar(*decidir_status(r.antes is not None, r.depois is not None, None))
+        return fechar(*decidir_status(r.antes is not None, r.depois is not None, None, **saz))
     m_antes, m_depois = medir(r.antes), medir(r.depois)
     if m_antes is None or m_depois is None:
         return fechar(*decidir_status(True, True, None, motivo_sem_medida=(
-            "sem L4 ou sem Sentinel-2 limpo para medir vegetação e solo; só há a imagem para conferência visual")))
+            "sem L4 ou sem Sentinel-2 limpo para medir vegetação e solo; só há a imagem para conferência visual"),
+            **saz))
     f, obs = medir_mudanca(m_antes, m_depois, mascara)
     conf.fracao_mudanca, conf.fracao_observada = f, obs
     incerta = not (r.antes.qualidade.aprovada and r.depois.qualidade.aprovada)
@@ -811,13 +876,14 @@ def confirmar(mancha: Mancha, fim: date, hoje: date, aquisicoes=None, avaliador=
         conf.janela = r2
         if outras:
             seg = max(outras, key=lambda c: c.data)
+            assert seg.data < r.depois.data   # r.depois é sempre a imagem depois mais recente
             m_seg = medir(seg)
             if m_seg is not None:
                 conf.segunda_depois = seg
                 conf.fracao_segunda = medir_mudanca(m_antes, m_seg, mascara)[0]
 
     return fechar(*decidir_status(True, True, f, obs, incerta, d3_pendente,
-                                  conf.fracao_sazonal, conf.fracao_segunda))
+                                  conf.fracao_sazonal, conf.fracao_segunda, **saz))
 
 
 # ------------------------------------------------------------ painel visual --

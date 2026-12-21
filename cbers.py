@@ -16,6 +16,7 @@ import hashlib
 import math
 import os
 import re
+import tempfile
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -239,9 +240,16 @@ def ler_recorte(href: str, bbox, resolucao: float, epsg: int = EPSG_SAIDA,
 
     if arquivo is not None:
         arquivo.parent.mkdir(parents=True, exist_ok=True)
-        tmp = arquivo.with_suffix(".tmp.npz")
-        np.savez_compressed(tmp, dados=dados)
-        os.replace(tmp, arquivo)
+        # nome temporário único: duas threads (ou duas sessões do app) podem ler o mesmo recorte
+        # ao mesmo tempo; com um nome fixo, uma apagava o temporário da outra
+        fd, tmp = tempfile.mkstemp(suffix=".npz", prefix=arquivo.stem + ".", dir=arquivo.parent)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                np.savez_compressed(fh, dados=dados)
+            os.replace(tmp, arquivo)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
     return Recorte(dados, transform, epsg, resolucao, _fracao_sem_dado(dados), href)
 
 

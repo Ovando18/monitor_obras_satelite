@@ -220,6 +220,27 @@ def test_cache_em_disco_evita_nova_leitura(tmp_path, monkeypatch):
     assert len(list(tmp_path.glob("*.npz"))) == 2
 
 
+def test_cache_aguenta_leituras_simultaneas_do_mesmo_recorte(tmp_path):
+    """Várias threads lendo o mesmo recorte sem cache: todas terminam e sobra um arquivo só."""
+    import concurrent.futures as cf
+    import threading
+    barreira = threading.Barrier(6)
+    original = np.savez_compressed
+
+    def gravar_junto(*a, **k):          # força as gravações a acontecerem ao mesmo tempo
+        barreira.wait(timeout=10)
+        return original(*a, **k)
+
+    cbers.np.savez_compressed = gravar_junto
+    try:
+        with cf.ThreadPoolExecutor(6) as ex:
+            rs = list(ex.map(lambda _: cbers.ler_recorte(FUS, BBOX, 2.0, cache_dir=tmp_path), range(6)))
+    finally:
+        cbers.np.savez_compressed = original
+    assert all(np.array_equal(rs[0].dados, r.dados, equal_nan=True) for r in rs)
+    assert len(list(tmp_path.iterdir())) == 1
+
+
 def test_leitura_repete_falha_de_rede_temporaria(monkeypatch):
     original, chamadas, esperas = rasterio.open, [], []
 

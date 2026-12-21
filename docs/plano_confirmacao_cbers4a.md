@@ -83,7 +83,7 @@ Todo relatório registra: **janela usada** (4, 6, 9 ou 12 meses), **código da d
 | Status | Critério |
 |---|---|
 | ✅ **CONFIRMADO** | No CBERS, "antes" vegetado ou vago e "depois" com solo exposto ou cobertura nova em ≥ 50% da mancha |
-| ❌ **NÃO CONFIRMADO** | Duas imagens CBERS "depois" mostram a área igual ao "antes" (≤ 20% da mancha), ou a área já tinha esse aspecto na mesma estação do ano anterior (efeito sazonal) |
+| ❌ **NÃO CONFIRMADO** | Duas imagens CBERS "depois" mostram a área igual ao "antes" (≤ 20% da mancha); ou o CBERS viu a mudança e depois a área voltou ao que era (temporária); ou o Sentinel-2 mostra que a área já tinha esse aspecto na mesma época de 1 ou 2 anos antes (sazonal, decide mesmo sem CBERS) |
 | ⚠️ **INCONCLUSIVO** | Imagens existem, mas com nuvem, borda ou co-registro ruim, ou a medição fica entre 20% e 50% |
 | ⏳ **PENDENTE** | Ainda não há cena CBERS "depois" dentro do limite de 12 meses. É o caso atual de todas as detecções de ago–dez/2026. |
 
@@ -129,7 +129,7 @@ Regras de prioridade:
 | 1 ✅ | `cbers.py`: busca por contorno, leitura de recortes (fusionado e L4), cache e retentativas | Testes de leitura com recortes gravados |
 | 2 ✅ | Regra da janela (D1–D5) e controle de qualidade | Testes unitários da janela e da qualidade |
 | 3 ✅ | Medição, classificação e painel visual | Testes de status |
-| 4 | Validação real em 2025 | Taxa de confirmação medida e limiares ajustados |
+| 4 ✅ | Validação real em 2025 | Taxa de confirmação medida e limiares ajustados |
 | 5 | Integração no app e no relatório | Teste de ponta a ponta no navegador sem erros |
 
 ### Fase 1 — concluída em 21/12/2026
@@ -248,6 +248,42 @@ No Rita Vieira, a única imagem "antes" aprovada para a região é a de 07/06/20
 - 22 erros introduzidos de propósito: 21 pegos. O que escapou é equivalente (a escolha da segunda imagem depois entre várias nunca acontece, porque o controle de qualidade para ao achar duas).
 
 Suíte completa: 125 testes sem rede e 5 com rede, todos passando.
+
+
+### Fase 4 — concluída em 21/12/2026
+
+**Como foi feita:**
+- Triagem Sentinel-2 em 5 janelas de 4 meses (set/2024 a dez/2025) nos 12 bairros: **15 manchas** (a janela ago–dez/2025 não achou nenhuma).
+- Confirmação de cada mancha em dois modos: **no dia da triagem** (o que o app teria mostrado) e **7 meses depois** (com mais imagens CBERS).
+- **Revisão visual** de todas as manchas com uma ficha: CBERS de 2 m antes/depois e Sentinel-2 antes, depois, 45 dias depois e um ano antes, com o contorno. Planilha em `docs/validacao_2025.csv`; exemplos em `docs/validacao_2025_exemplos.png`.
+- Não há vistoria de campo: o rótulo é a minha leitura das imagens, e 3 manchas ficaram "incerto".
+
+**Resultado da revisão:** 1 obra real (terraplanagem em Moreninhas), 3 incertas e **11 falsas**. Das falsas, 8 são o mesmo fenômeno: **lote roçado, queimado ou com capim seco na estiagem**, que na mesma época do ano anterior já tinha esse aspecto e volta a ficar verde nas chuvas. As outras são uma roçada temporária em dezembro e duas manchas sem mudança visível a 2 m.
+
+**O que isso mostrou sobre a confirmação da Fase 3:** o CBERS-4A, olhando na mesma época, vê a mesma coisa que o Sentinel-2. Ele confirma que **a mudança aconteceu**, mas não que **é obra**. No modo "no dia da triagem", a Fase 3 confirmou 2 manchas falsas (o mesmo lote sazonal da Vila Nasser, em duas janelas).
+
+**Regras novas** (`confirmacao.py`):
+1. **Teste sazonal com o arquivo Sentinel-2** (`medir_sazonal_s2`): mede a mudança na mancha entre a mesma época de 1 e 2 anos antes (± 25 dias) e a primeira data "depois". Se a menor delas for ≤ 20%, a área já era assim: **NÃO CONFIRMADO (sazonal)**. Vale para todas as manchas e não depende do CBERS — o que importa, porque em 2026 quase não há cenas CBERS.
+2. **Mudança temporária:** se o CBERS viu a mudança numa imagem e, numa imagem mais recente, a área voltou ao que era, **NÃO CONFIRMADO (temporária)** — obra não desfaz. Antes isso ficava INCONCLUSIVO ("discordam").
+
+**Antes e depois das regras novas** (15 manchas):
+
+| Revisão visual | Fase 3, no dia da triagem | Fase 4, no dia da triagem | Fase 4, 7 meses depois |
+|---|---|---|---|
+| Real (1) | CONFIRMADO | CONFIRMADO | CONFIRMADO |
+| Incerta (3) | 2 PENDENTE, 1 INCONCLUSIVO | 2 PENDENTE, 1 INCONCLUSIVO | 3 NÃO CONFIRMADO |
+| Falsa (11) | **2 CONFIRMADO**, 1 NÃO CONFIRMADO, 8 PENDENTE | **8 NÃO CONFIRMADO**, 3 PENDENTE | 9 NÃO CONFIRMADO, 2 INCONCLUSIVO |
+
+- Nenhuma mancha falsa é mais "confirmada", e a obra real continua confirmada nos dois modos.
+- As 3 incertas viram NÃO CONFIRMADO 7 meses depois porque duas imagens CBERS posteriores não mostram mudança. Em Chácara Cachoeira/Carandá, a imagem "antes" é de setembro (seca) e a "depois" de julho (seca), então as duas mostram o mesmo capim seco; o resultado pode estar certo, mas a comparação é entre estações iguais e não diz muito.
+
+**Limiares:** os de status (50% / 20%) ficaram como estavam: as medições do CBERS caíram longe deles (0–12% ou 93–100%), com uma única exceção de 26%. O limiar sazonal ficou em 20%: as manchas sazonais deram 0–6%, e a obra real 93–100%. Subir para 50% pegaria mais uma falsa (46%), mas com uma única obra real na amostra não há como medir o custo disso, então mantive o valor mais conservador. A amostra é pequena (15 manchas, 1 obra) — os números são indicativos, não uma taxa estatística.
+
+**Período atual (ago–dez/2026):** das 5 manchas MÉDIA, a da Coophavila II passa a NÃO CONFIRMADO (sazonal: em 24/10/2025 o lote já estava assim). As outras 4 ficam PENDENTE (sem CBERS depois de 15/01/2026). Vila Nasser e Chácara Cachoeira continuam com solo exposto em dezembro, já nas chuvas, o que é um bom sinal de obra.
+
+**Bug encontrado:** duas threads lendo o mesmo recorte gravavam o mesmo arquivo temporário do cache e uma derrubava a outra (`FileNotFoundError`). Isso também aconteceria no app com dois usuários simultâneos. O cache agora usa um nome temporário único; há um teste que força 6 gravações simultâneas e falha no código antigo.
+
+**Testes:** 12 testes novos (regras sazonal e temporária, leitor Sentinel-2 falso, cache concorrente) e um teste com rede que reproduz o lote sazonal da Vila Nasser e a obra de Moreninhas. 12 erros introduzidos de propósito, todos pegos. Suíte: 137 testes sem rede e 6 com rede, todos passando.
 
 ## Fontes
 
