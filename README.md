@@ -1,6 +1,11 @@
 # 🛰️ Monitor de Obras por Satélite — Campo Grande/MS
 
-Painel em Streamlit que usa imagens gratuitas **Sentinel-2 L2A** (10 m/pixel, via Microsoft Planetary Computer) para encontrar indícios de obra (supressão de vegetação, solo exposto, cobertura nova) em bairros de Campo Grande/MS e priorizar vistorias.
+Painel em Streamlit que usa imagens gratuitas **Sentinel-2 L2A** (10 m/pixel, via Microsoft Planetary Computer) para encontrar indícios de obra (telhado/laje novos, supressão de vegetação, solo exposto) em Campo Grande/MS e priorizar vistorias.
+
+O painel tem duas análises:
+
+- **🎯 Alvos por lote (detalhado)**: varre bairros (com raio), um endereço/coordenada ou a cidade inteira e lista **cada lote** com indício de obra, a partir de ~300 m², com a variação entre as imagens, quando a mudança apareceu, mapa com satélite de alta resolução e recorte CBERS-4A de 2 m.
+- **🏘️ Prioridade por bairro (resumo)**: classifica bairros em ALTA/MÉDIA/BAIXA e confirma com o CBERS-4A.
 
 ![Painel](docs/painel.png)
 
@@ -15,13 +20,32 @@ streamlit run app.py
 
 O painel abre em `http://localhost:8501`. Escolha o período, os bairros e clique em **Executar Análise e Gerar Relatório**. Na primeira execução, o download das cenas leva cerca de 1 a 2 minutos para 12 bairros. Depois, os resultados ficam em cache por 1 hora.
 
-Acesso à internet necessário: `planetarycomputer.microsoft.com` e `*.blob.core.windows.net` (Sentinel-2), `data.inpe.br` (CBERS-4A, para a confirmação), `nominatim.openstreetmap.org` (endereços) e as CDNs do Leaflet/folium (mapa, no navegador).
+Acesso à internet necessário: `planetarycomputer.microsoft.com` e `*.blob.core.windows.net` (Sentinel-2), `data.inpe.br` (CBERS-4A, para a confirmação), `nominatim.openstreetmap.org` (endereços) e, no navegador, as CDNs do Leaflet/folium e `server.arcgisonline.com` (satélite de alta resolução).
 
 ### Publicar no Streamlit Community Cloud
 
 Em [share.streamlit.io](https://share.streamlit.io) → **Create app**, escolha este repositório, a branch `main` e o arquivo `app.py`. Em **Advanced settings**, selecione **Python 3.12** (a versão testada). Nenhuma chave de API é necessária: o Planetary Computer, o catálogo do INPE e o Nominatim são públicos.
 
-## Como a detecção funciona
+## Alvos por lote
+
+A lógica fica em [`deteccao.py`](deteccao.py) e a página em [`pagina_alvos.py`](pagina_alvos.py).
+
+1. **Série de até 8 imagens**: as menos nubladas do período (até 6) e, como referência "antes", as 2 mais recentes de antes do período. A janela total nunca passa de 12 meses. Nuvem e sombra são tratadas pixel a pixel, com **margem de 100 m** em volta (bordas de nuvem e névoa clareiam e imitariam telhado).
+2. **Ponto de corte testado em todas as posições** (≥ 2 imagens antes e ≥ 2 depois). Um pixel muda quando a mudança vale em **todas** as imagens depois em que ele está sem nuvem. O primeiro corte em que isso acontece diz **quando** a mudança apareceu.
+3. Dois tipos de mudança:
+   - *Nova cobertura / edificação*: o pixel ficou ≥ 0,06 mais claro (reflectância) e ≥ 30% mais claro que antes, sem vegetação. Vale em área já urbanizada.
+   - *Supressão de vegetação / solo exposto*: os critérios da triagem por bairro.
+4. **Alvo**: ≥ 2 pixels fortes e ≥ 300 m². Pedaços a 10 m uns dos outros se juntam. Pixels vizinhos com metade da mudança, a até 20 m do núcleo, entram na área (obra em andamento clareia aos poucos). Manchas acima de 3 ha são descartadas (nuvem/névoa).
+5. **Teste sazonal**: o mesmo recorte é analisado na **mesma época do ano anterior**. Se a variação deste ano não passa a do ano anterior por pelo menos 0,06 de brilho (ou 0,15 de NDVI), o alvo é **sazonal** e fica oculto (opção para mostrar). Motivo: telhados metálicos ficam mais claros no verão, com o sol mais alto, e isso se repete todo ano.
+6. **Força**: score = área (centenas de m²) × variação total do lote. Forte ≥ 1,2 ou ≥ 1.000 m²; Moderado ≥ 0,5; Fraco abaixo.
+
+Para cada alvo o painel mostra o recorte de 320 × 320 m em todas as datas, a curva de brilho/NDVI, a variação no ano anterior, o link do Google Maps, um mapa com a camada de **satélite de alta resolução (Esri World Imagery)** e o recorte **CBERS-4A de 2 m** do INPE (antes da mudança e o mais recente).
+
+**Desempenho medido** (período 23/08 a 21/12/2026): raio de 1 km, ~20 s; cidade inteira (30 células de 5 km, 2 por vez, incluindo a mesma época do ano anterior), cerca de 7 min, com pico de memória de ~1 GB. Na cidade inteira foram 6.531 alvos, dos quais 3.180 sazonais (ocultos) e 3.351 mudanças novas: 2.144 Forte, 1.032 Moderado e 175 Fraco; 2.588 de nova cobertura e 763 de vegetação/solo exposto. Uma célula pode falhar por instabilidade do armazenamento do Planetary Computer; o painel avisa e, ao buscar de novo, só ela é refeita (as outras ficam em cache).
+
+![Alvo](docs/alvo_detalhe.png)
+
+## Como a detecção funciona (prioridade por bairro)
 
 A lógica fica em [`analise_obras.py`](analise_obras.py), sem dependência do Streamlit, e os limiares estão no topo do arquivo.
 
@@ -75,7 +99,8 @@ Na validação com 15 manchas de 2024–2025 ([plano e resultados](docs/plano_co
 ## Limitações
 
 - Não há validação com vistorias de campo. A taxa real de acertos e de obras que escapam ainda é desconhecida.
-- Obras menores que cerca de 1.000 m², como uma casa em lote comum, ficam abaixo do que o Sentinel-2 detecta com confiança.
+- Sentinel-2 tem 10 m/pixel: os alvos por lote detectam mudanças a partir de ~300 m² (uma casa em lote comum fica no limite). A imagem do satélite não mostra a casa com nitidez; para ver o lote de perto, use a camada de alta resolução da Esri (imagem atual, sem data definida), o Google Maps e o CBERS-4A de 2 m.
+- Revisão visual dos alvos (sem vistoria de campo): no recorte de teste, a maioria dos alvos não sazonais mostra telhado claro novo; os sazonais são telhados que já existiam. A taxa real de acerto continua desconhecida.
 - O CBERS-4A tem poucas aquisições recentes sobre Campo Grande (uma cena útil em 2026); sem ela, a confirmação fica PENDENTE.
 - No auge da estiagem, pasto e terreno baldio secando ainda geram falsos positivos na triagem. A confirmação rebaixa os que se repetem na mesma época de anos anteriores, mas não todos.
 - Os pontos dos bairros são coordenadas aproximadas, e cada análise cobre um recorte de ~1,2 × 1,3 km ao redor do ponto.
@@ -84,4 +109,5 @@ Na validação com 15 manchas de 2024–2025 ([plano e resultados](docs/plano_co
 
 - Imagens: Copernicus Sentinel-2 (ESA), via [Microsoft Planetary Computer](https://planetarycomputer.microsoft.com/).
 - Endereços: © OpenStreetMap contributors (Nominatim).
+- Mapa de alta resolução: Esri World Imagery (Esri, Maxar, Earthstar Geographics), carregado no navegador de quem usa o painel.
 - Confirmação: CBERS-4A WPM (INPE), via [catálogo STAC do INPE](https://data.inpe.br/stac/browser/).

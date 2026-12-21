@@ -19,6 +19,7 @@ from rasterio.transform import Affine
 
 import analise_obras as ao
 import confirmacao as cf
+import pagina_alvos as pa
 
 # Recortes CBERS-4A e Sentinel-2 da confirmação ficam em disco entre execuções
 CACHE_CBERS = os.path.join(tempfile.gettempdir(), "monitor_obras_cbers")
@@ -50,6 +51,9 @@ BAIRROS_CG = {
     "Coophavila II": (-20.5150, -54.6780),
     "Santo Amaro": (-20.4480, -54.6680),
 }
+
+PAGINA_ALVOS = "🎯 Alvos por lote (detalhado)"
+PAGINA_BAIRROS = "🏘️ Prioridade por bairro (resumo)"
 
 # Bounding box aproximado (em graus) ao redor do ponto (~1.2 km x 1.2 km)
 DELTA_DEG = 0.006
@@ -212,6 +216,20 @@ with st.sidebar:
 
     data_inicio = st.date_input("Data inicial", value=quatro_meses_atras)
     data_fim = st.date_input("Data final", value=hoje)
+    modo_pagina = st.radio(
+        "Tipo de análise", [PAGINA_ALVOS, PAGINA_BAIRROS], index=0,
+        help="Alvos por lote: cada lote com indício de obra, com zoom e a variação entre as imagens. "
+             "Prioridade por bairro: resumo por bairro com confirmação CBERS-4A.",
+    )
+    st.divider()
+    if modo_pagina == PAGINA_ALVOS:
+        opcoes_alvos = pa.sidebar(BAIRROS_CG)
+    
+if modo_pagina == PAGINA_ALVOS:
+    pa.render(opcoes_alvos, data_inicio, data_fim, BAIRROS_CG, obter_endereco_completo)
+    st.stop()
+
+with st.sidebar:
     max_nuvens = st.slider(
         "Máx. nuvens sobre o bairro (%)", 0, 30, 10,
         help="Medido no recorte do bairro (máscara SCL + teste de nuvem), não no tile inteiro do satélite.",
