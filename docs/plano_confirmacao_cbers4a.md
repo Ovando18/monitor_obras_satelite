@@ -126,11 +126,27 @@ Regras de prioridade:
 
 | Fase | Entrega | Critério de pronto |
 |---|---|---|
-| 1 | `cbers.py`: busca por contorno, leitura de recortes (fusionado e L4), cache e retentativas | Testes de leitura com recortes gravados |
+| 1 ✅ | `cbers.py`: busca por contorno, leitura de recortes (fusionado e L4), cache e retentativas | Testes de leitura com recortes gravados |
 | 2 | Regra da janela (D1–D5) e controle de qualidade | Testes unitários da janela e da qualidade |
 | 3 | Medição, classificação e painel visual | Testes de status |
 | 4 | Validação real em 2025 | Taxa de confirmação medida e limiares ajustados |
 | 5 | Integração no app e no relatório | Teste de ponta a ponta no navegador sem erros |
+
+### Fase 1 — concluída em 21/12/2026
+
+- `cbers.py`:
+  - `buscar_aquisicoes` busca no STAC do INPE com margem de 100 m, descarta cenas que só tocam a área e junta o fusionado e o L4 da mesma data e órbita em uma `Aquisicao`.
+  - `ler_fusionado`, `ler_l4` e `ler_recorte` leem só os blocos necessários e reprojetam para EPSG:31981 numa grade alinhada à resolução, para que recortes de datas diferentes caiam nos mesmos pixels. Pixel sem dado vira NaN, e cada recorte informa a fração sem dado.
+  - O cache em disco fica em `~/.cache/monitor_obras/cbers`, ou na pasta indicada por `MONITOR_OBRAS_CACHE`.
+  - As novas tentativas usam o mesmo `com_tentativas` do app, sem repetir erros de programação.
+- Medido sobre a Vila Nasser, num recorte de 1,3 km:
+  - busca de 2025–2026: 7,6 s, com 6 aquisições (fusionados em 07/05, 07/06, 08/07 e 13/09/2025 e em 15/01/2026);
+  - recorte fusionado de 2 m: 6,8 s;
+  - vermelho e NIR do L4 a 8 m: 21,9 s.
+- `tests/test_cbers.py`: 15 testes sem rede, com recortes reais gravados em `tests/fixtures/cbers` (112 KB). Um 16º teste compara o recorte gravado com o baixado do INPE e só roda com `CBERS_REDE=1`.
+  - Cobrem a posição geográfica (um alvo conhecido cai no pixel certo, com erro de até 12 m) e o alinhamento entre L4 e fusionado.
+  - Também cobrem bordas de cena, cache, falhas temporárias e erros de programação.
+  - Introduzi 8 erros de propósito no módulo, um de cada vez, e cada um quebrou pelo menos um teste.
 
 ## Fontes
 
