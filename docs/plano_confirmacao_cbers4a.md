@@ -130,7 +130,7 @@ Regras de prioridade:
 | 2 ✅ | Regra da janela (D1–D5) e controle de qualidade | Testes unitários da janela e da qualidade |
 | 3 ✅ | Medição, classificação e painel visual | Testes de status |
 | 4 ✅ | Validação real em 2025 | Taxa de confirmação medida e limiares ajustados |
-| 5 | Integração no app e no relatório | Teste de ponta a ponta no navegador sem erros |
+| 5 ✅ | Integração no app e no relatório | Teste de ponta a ponta no navegador sem erros |
 
 ### Fase 1 — concluída em 21/12/2026
 
@@ -284,6 +284,35 @@ Suíte completa: 125 testes sem rede e 5 com rede, todos passando.
 **Bug encontrado:** duas threads lendo o mesmo recorte gravavam o mesmo arquivo temporário do cache e uma derrubava a outra (`FileNotFoundError`). Isso também aconteceria no app com dois usuários simultâneos. O cache agora usa um nome temporário único; há um teste que força 6 gravações simultâneas e falha no código antigo.
 
 **Testes:** 12 testes novos (regras sazonal e temporária, leitor Sentinel-2 falso, cache concorrente) e um teste com rede que reproduz o lote sazonal da Vila Nasser e a obra de Moreninhas. 12 erros introduzidos de propósito, todos pegos. Suíte: 137 testes sem rede e 6 com rede, todos passando.
+
+
+### Fase 5 — concluída em 21/12/2026
+
+**No painel** (`app.py`):
+- A triagem agora guarda as manchas de cada bairro, com contorno, e o transform da grade do Sentinel-2.
+- **Bairros ALTA** são confirmados automaticamente depois da triagem. **MÉDIA**: botão "🛰️ Confirmar com CBERS-4A" em cada bairro, ou a opção "Confirmar também os bairros MÉDIA automaticamente" na barra lateral (vale também depois da análise, sem refazer a triagem).
+- São verificadas as **3 maiores manchas** de cada bairro, em paralelo (3 de cada vez). Uma mancha que falha (INPE ou Planetary Computer fora do ar) não derruba as outras: aparece um aviso com o botão "🔁 Tentar de novo", e a falha não fica em cache.
+- **Prioridade final do bairro** (`resumo_bairro`): alguma mancha CONFIRMADA mantém a prioridade com a anotação; todas as manchas verificadas e NÃO CONFIRMADAS rebaixam um nível; nos outros casos a prioridade da triagem fica. Mapa, métricas, filtro "apenas Alta/Média" e ordenação usam a prioridade final.
+- Em cada bairro, a seção "🛰️ Confirmação CBERS-4A" mostra, por mancha, o status, o motivo, as datas e o painel visual da Fase 3.
+
+**No relatório:**
+- Tabela de bairros com as colunas *Prioridade (triagem)*, *Confirmação CBERS-4A* e *Prioridade* (final).
+- Nova tabela e novo CSV **"Manchas"**: coordenadas, datas da mudança no Sentinel-2, status, motivo, datas CBERS antes/depois, janela, dúvidas, mudança CBERS (%) e mudança vs. ano anterior (%).
+- O HTML inclui as duas tabelas.
+
+**Outras correções:** o catálogo do INPE só anuncia GET, então a busca passou a usar GET (sumiu o aviso `PystacClientWarning` no log). O painel do bairro continua aberto depois do clique em "Confirmar", mesmo quando o rótulo muda porque a prioridade caiu.
+
+**Teste de ponta a ponta no navegador** (Chromium, 12 bairros, servidor local):
+
+| Cenário | Resultado |
+|---|---|
+| Período atual (22/08 a 21/12/2026): análise, botão na Coophavila II e depois "confirmar todas as MÉDIA" | Coophavila II passa de MÉDIA para BAIXA (sazonal: em 24/10/2025 o lote já estava assim); as outras 4 MÉDIA ficam PENDENTE; métricas 0 ALTA / 4 MÉDIA; mapa com 4 laranja e 8 verdes |
+| 01/06 a 01/10/2025, com um bairro ALTA | Coophavila II confirmada automaticamente: mancha de 7.600 m² PENDENTE e de 3.900 m² NÃO CONFIRMADA (sazonal); o bairro continua ALTA porque uma mancha ficou pendente |
+| Downloads (bairros CSV, manchas CSV, HTML) nos dois cenários | Arquivos corretos; o HTML tem as duas tabelas |
+
+Nenhum erro de JavaScript e nenhum erro no log do servidor. Uma confirmação leva cerca de 20 s na primeira vez; depois fica em cache enquanto o app estiver no ar.
+
+**Para o Streamlit Cloud:** nada a configurar; o catálogo e as imagens do INPE são públicos (`data.inpe.br`). Os recortes ficam em disco na pasta temporária do servidor.
 
 ## Fontes
 

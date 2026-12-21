@@ -483,3 +483,37 @@ def test_sazonal_s2_real_lote_da_vila_nasser_e_obra_de_moreninhas():
     assert f is not None and f <= cf.LIMIAR_NAO_CONFIRMA and d.year in (2023, 2024)
     f, _ = cf.medir_sazonal_s2(obra, cf.contexto_da_mancha(obra))
     assert f is not None and f >= cf.LIMIAR_CONFIRMA
+
+
+# ================================================ integração no app ==
+def test_resumo_bairro():
+    r = cf.resumo_bairro("ALTA (Crítica)", ["NÃO CONFIRMADO", "NÃO CONFIRMADO"], 2)
+    assert r["prioridade"] == "MÉDIA" and "rebaixada" in r["anotacao"] and r["resumo"] == "❌ 2 não confirmada"
+    # uma mancha não verificada impede o rebaixamento
+    r = cf.resumo_bairro("ALTA (Crítica)", ["NÃO CONFIRMADO", "NÃO CONFIRMADO"], 3)
+    assert r["prioridade"] == "ALTA (Crítica)" and "1 não verificada" in r["resumo"]
+    r = cf.resumo_bairro("MÉDIA", ["NÃO CONFIRMADO", "CONFIRMADO"], 2)
+    assert r["prioridade"] == "MÉDIA" and r["anotacao"] == "confirmado pelo CBERS-4A"
+    assert r["resumo"] == "✅ 1 confirmada, ❌ 1 não confirmada"
+    r = cf.resumo_bairro("MÉDIA", ["NÃO CONFIRMADO", "PENDENTE"], 2)
+    assert r["prioridade"] == "MÉDIA" and r["anotacao"] == ""
+    assert cf.resumo_bairro("MÉDIA", [], 2)["resumo"] == "não verificado"
+    with pytest.raises(ValueError):
+        cf.resumo_bairro("ALTA", [], 1)
+
+
+def test_confirmar_para_relatorio_sem_arrays():
+    import pickle
+    from shapely import wkt
+    m = _mancha()
+    d = {"bbox": m.bbox, "area_m2": 2000.0, "ultima_antes": m.ultima_antes, "primeira_depois": m.primeira_depois,
+         "ndvi_antes": 0.7, "ndvi_depois": 0.1, "geometria": cf.geometria_utm(m)}
+    aqs = [_aq(date(2026, 9, 20)), _aq(date(2026, 11, 15))]
+    mundo = Mundo({date(2026, 9, 20): 0.0, date(2026, 11, 15): 0.9})
+    r = cf.confirmar_para_relatorio(d, "Vila Nasser #1", FIM, HOJE, aquisicoes=aqs, avaliador=mundo.avaliar,
+                                    medidor=mundo.medir, leitor_referencia=lambda b, dd: None, leitor_sazonal=sem_s2)
+    assert r["status"] == "CONFIRMADO" and r["png"][:4] == b"\x89PNG"
+    assert -20.42 < r["centro"][0] < -20.41 and -54.63 < r["centro"][1] < -54.62
+    assert r["linha"]["Status CBERS"] == "✅ CONFIRMADO"
+    assert len(pickle.dumps(r)) < 400_000                      # leve para o session_state
+    assert cf.chave_mancha(d) == cf.chave_mancha(dict(d)) and wkt.loads(cf.chave_mancha(d)[4]).area > 0

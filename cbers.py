@@ -183,7 +183,8 @@ def buscar_aquisicoes(bbox, inicio: str, fim: str, margem_m: float = MARGEM_M,
     def consultar():
         cat = catalogo if catalogo is not None else abrir_catalogo()
         busca = cat.search(collections=list(colecoes), bbox=list(area),
-                           datetime=f"{inicio}/{fim}", max_items=1000)
+                           datetime=f"{inicio}/{fim}", max_items=1000,
+                           method="GET")   # o catálogo do INPE só anuncia GET
         return [_item_dict(i) for i in busca.items()]
 
     extras = {} if dormir is None else {"dormir": dormir}

@@ -1,4 +1,7 @@
 import io
+import os
+import tempfile
+import concurrent.futures as futures
 from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
@@ -12,7 +15,13 @@ import stackstac
 from geopy.geocoders import Nominatim
 from geopy.extra.rate_limiter import RateLimiter
 
+from rasterio.transform import Affine
+
 import analise_obras as ao
+import confirmacao as cf
+
+# Recortes CBERS-4A e Sentinel-2 da confirmação ficam em disco entre execuções
+CACHE_CBERS = os.path.join(tempfile.gettempdir(), "monitor_obras_cbers")
 
 # -----------------------------------------------------------------------------
 # Configuração da Página
@@ -92,7 +101,7 @@ def _carregar_cenas_limpas(lat: float, lon: float, data_inicio: str, data_fim: s
     )
     items = sorted(search.items(), key=lambda x: x.datetime)
     if len(items) < 2:
-        return [], len(items)
+        return [], len(items), None
 
     data = stackstac.stack(
         items,
@@ -105,6 +114,7 @@ def _carregar_cenas_limpas(lat: float, lon: float, data_inicio: str, data_fim: s
         fill_value=np.float32(np.nan),
     ).compute()
     arr = data.values  # (T, 5, H, W)
+    transform = data.attrs.get("transform") or Affine(10, 0, float(data.x[0]), 0, -10, float(data.y[0]))
 
     candidatas = []
     for t, item in enumerate(items):
@@ -116,7 +126,7 @@ def _carregar_cenas_limpas(lat: float, lon: float, data_inicio: str, data_fim: s
 
     # nuvem/sombra/névoa sobre o recorte, deduplicação por data e espaçamento no período
     selecionadas = ao.selecionar_cenas(candidatas, max_nuvem_local, n=4)
-    return selecionadas, len(items)
+    return selecionadas, len(items), tuple(transform)[:6]
 
 
 def gerar_figura_comparativa_4_imagens(cenas, bairro, analise):
@@ -156,7 +166,7 @@ def gerar_figura_comparativa_4_imagens(cenas, bairro, analise):
     return fig
 
 
-def gerar_relatorio_html(df: pd.DataFrame) -> bytes:
+def gerar_relatorio_html(df: pd.DataFrame, df_manchas: pd.DataFrame | None = None) -> bytes:
     """Exporta relatório formatado em HTML (pronto para impressão em PDF)."""
     html = f"""
     <html>
@@ -177,7 +187,10 @@ def gerar_relatorio_html(df: pd.DataFrame) -> bytes:
         <h1>Relatório de Fiscalização por Satélite — Campo Grande / MS</h1>
         <p><strong>Gerado em:</strong> {datetime.now().strftime('%d/%m/%Y %H:%M')}</p>
         <p><strong>Fonte das imagens:</strong> Sentinel-2 L2A (Copernicus/ESA) via Microsoft Planetary Computer (Gratuito, 10m/pixel)</p>
+        <p><strong>Confirmação:</strong> CBERS-4A (INPE, 2 m) e comparação com a mesma época de anos anteriores no Sentinel-2.</p>
         {df.to_html(index=False, classes="tabela", escape=True)}
+        {"" if df_manchas is None or df_manchas.empty else
+         "<h2>Manchas verificadas</h2>" + df_manchas.to_html(index=False, classes="tabela", escape=True)}
     </body>
     </html>
     """
@@ -213,6 +226,15 @@ with st.sidebar:
     )
 
     apenas_prioridade = st.checkbox("Mostrar apenas Prioridade Alta / Média", value=False)
+
+    st.divider()
+    st.header("🛰️ Confirmação")
+    confirmar_media = st.checkbox(
+        "Confirmar também os bairros MÉDIA automaticamente", value=False,
+        help="Bairros ALTA são sempre confirmados com o CBERS-4A (INPE, 2 m) e com a mesma época "
+             "de anos anteriores. Para MÉDIA há um botão em cada bairro; marque aqui para confirmar "
+             "todos de uma vez (cerca de 30 s por mancha na primeira vez).",
+    )
     executar = st.button("🔎 Executar Análise e Gerar Relatório", type="primary", width="stretch")
 
 # -----------------------------------------------------------------------------
@@ -225,13 +247,13 @@ def fmt_int(x) -> str:
 
 def executar_analise(bairros, data_inicio, data_fim, max_nuvens) -> dict:
     """Roda a análise e devolve tudo o que a tela precisa (fica guardado em st.session_state)."""
-    resultados, figuras, avisos, erros = [], {}, [], []
+    resultados, figuras, avisos, erros, manchas = [], {}, [], [], {}
     barra = st.progress(0, text="Consultando catálogo de satélite gratuito...")
     for idx, bairro in enumerate(bairros):
         lat, lon = BAIRROS_CG[bairro]
         barra.progress(idx / len(bairros), text=f"Analisando bairro: {bairro}...")
         try:
-            cenas, n_candidatas = carregar_cenas_limpas(
+            cenas, n_candidatas, transform = carregar_cenas_limpas(
                 lat, lon, data_inicio.strftime("%Y-%m-%d"), data_fim.strftime("%Y-%m-%d"), max_nuvens
             )
             if len(cenas) < 2:
@@ -242,10 +264,12 @@ def executar_analise(bairros, data_inicio, data_fim, max_nuvens) -> dict:
                 continue
 
             analise = ao.analisar_alteracao_obras(cenas)
+            manchas[bairro] = ao.extrair_manchas(analise, cenas, Affine(*transform))
             endereco = obter_endereco_completo(lat, lon)
             datas = [c["data"] for c in cenas]
 
             resultados.append({
+                "_prioridade_triagem": analise["prioridade"],
                 "Prioridade": f"{analise['icone']} {analise['prioridade']}",
                 "Bairro": bairro,
                 "Área Alterada (ha)": analise["area_ha"],
@@ -284,10 +308,96 @@ def executar_analise(bairros, data_inicio, data_fim, max_nuvens) -> dict:
     if not df_total.empty:
         df_total = df_total.sort_values(by=["Área Alterada (ha)", "Maior Mancha (m²)"], ascending=False)
     return dict(
-        df_total=df_total, figuras=figuras, avisos=avisos, erros=erros,
+        df_total=df_total, figuras=figuras, avisos=avisos, erros=erros, manchas=manchas,
+        confirmacoes={}, erros_confirmacao={},
         periodo=f"{data_inicio:%d/%m/%Y} a {data_fim:%d/%m/%Y}",
-        gerado_em=datetime.now(),
+        fim=data_fim, gerado_em=datetime.now(),
     )
+
+
+# -----------------------------------------------------------------------------
+# Confirmação CBERS-4A (por mancha)
+# -----------------------------------------------------------------------------
+@st.cache_resource
+def cache_confirmacoes() -> dict:
+    """Confirmações já feitas (só as que deram certo), compartilhadas entre sessões."""
+    return {}
+
+
+def confirmar_bairro(res: dict, bairro: str, barra=None) -> None:
+    """Confirma as maiores manchas do bairro em paralelo e guarda o resultado em `res`."""
+    lista = res["manchas"].get(bairro, [])[:cf.MAX_MANCHAS_CONFIRMAR]
+    fim, hoje = res["fim"], datetime.today().date()
+    cache = cache_confirmacoes()
+    saida, falhas = [None] * len(lista), []
+
+    def um(i, d):
+        chave = (cf.chave_mancha(d), fim, hoje)
+        if chave not in cache:
+            cache[chave] = cf.confirmar_para_relatorio(d, f"{bairro} #{i + 1}", fim, hoje, cache_dir=CACHE_CBERS)
+        return cache[chave]
+
+    with futures.ThreadPoolExecutor(3) as ex:
+        tarefas = {ex.submit(um, i, d): i for i, d in enumerate(lista)}
+        for n, t in enumerate(futures.as_completed(tarefas), 1):
+            i = tarefas[t]
+            try:
+                saida[i] = t.result()
+            except Exception as e:  # noqa: BLE001 - uma mancha com falha não derruba as outras
+                falhas.append(f"{bairro} #{i + 1}: {type(e).__name__}: {e}")
+            if barra is not None:
+                barra.progress(n / len(lista), text=f"Confirmando {bairro}: mancha {n} de {len(lista)}...")
+    res["confirmacoes"][bairro] = [r for r in saida if r is not None]
+    if falhas:
+        res["erros_confirmacao"][bairro] = falhas
+
+
+def bairros_para_confirmar(res: dict, incluir_media: bool) -> list[str]:
+    alvo = ("ALTA (Crítica)", "MÉDIA") if incluir_media else ("ALTA (Crítica)",)
+    df_t = res["df_total"]
+    if df_t.empty:
+        return []
+    return [b for b, p in zip(df_t["Bairro"], df_t["_prioridade_triagem"])
+            if p in alvo and res["manchas"].get(b) and b not in res["confirmacoes"]]
+
+
+def aplicar_confirmacao(res: dict) -> pd.DataFrame:
+    """Tabela por bairro com a prioridade final e o resumo da confirmação."""
+    df_t = res["df_total"].copy()
+    finais, icones, resumos = [], [], []
+    for _, row in df_t.iterrows():
+        confs = res["confirmacoes"].get(row["Bairro"])
+        if confs is None:
+            p = row["_prioridade_triagem"]
+            finais.append(p); icones.append(cf.ICONE_PRIORIDADE[p])
+            resumos.append("—" if p == "BAIXA" else "não verificado")
+            continue
+        r = cf.resumo_bairro(row["_prioridade_triagem"], [c["status"] for c in confs],
+                             min(len(res["manchas"].get(row["Bairro"], [])), cf.MAX_MANCHAS_CONFIRMAR))
+        finais.append(r["prioridade"]); icones.append(r["icone"])
+        resumos.append(r["resumo"] + (f" — {r['anotacao']}" if r["anotacao"] else ""))
+    df_t["_prioridade_final"] = finais
+    df_t["Prioridade"] = [f"{i} {p}" for i, p in zip(icones, finais)]
+    df_t.insert(1, "Prioridade (triagem)", [f"{cf.ICONE_PRIORIDADE[p]} {p}" for p in df_t["_prioridade_triagem"]])
+    df_t.insert(2, "Confirmação CBERS-4A", resumos)
+    ordem = {p: i for i, p in enumerate(reversed(cf.ORDEM_PRIORIDADE))}
+    df_t["_ordem"] = df_t["_prioridade_final"].map(ordem)
+    return df_t.sort_values(by=["_ordem", "Área Alterada (ha)", "Maior Mancha (m²)"],
+                            ascending=[True, False, False])
+
+
+def tabela_manchas(res: dict) -> pd.DataFrame:
+    linhas = []
+    for bairro, confs in res["confirmacoes"].items():
+        for c in confs:
+            lat, lon = c["centro"]
+            linhas.append({
+                "Mancha": c["rotulo"], "Área (m²)": c["area_m2"],
+                "Coordenadas (Lat, Lon)": f"{lat:.5f}, {lon:.5f}",
+                "Mudança no Sentinel-2": f"{c['s2'][0]:%d/%m/%Y} → {c['s2'][1]:%d/%m/%Y}",
+                **c["linha"],
+            })
+    return pd.DataFrame(linhas)
 
 
 if executar:
@@ -298,9 +408,14 @@ if executar:
         st.warning("A data inicial precisa ser anterior à data final.")
         st.session_state.pop("resultado", None)
     else:
-        st.session_state["resultado"] = executar_analise(
-            bairros_selecionados, data_inicio, data_fim, max_nuvens
-        )
+        resultado = executar_analise(bairros_selecionados, data_inicio, data_fim, max_nuvens)
+        pendentes = bairros_para_confirmar(resultado, confirmar_media)
+        if pendentes:
+            barra_c = st.progress(0, text="Confirmando com CBERS-4A...")
+            for b in pendentes:
+                confirmar_bairro(resultado, b, barra_c)
+            barra_c.progress(1.0, text="Confirmação concluída!")
+        st.session_state["resultado"] = resultado
 
 # Os resultados ficam em st.session_state: o mapa, os downloads e o filtro de prioridade
 # disparam reruns do script, e sem isso a página voltaria à tela inicial.
@@ -317,12 +432,28 @@ for msg in res["avisos"]:
 for msg in res["erros"]:
     st.error(msg)
 
-df_total = res["df_total"]
-if df_total.empty:
+if res["df_total"].empty:
     st.info("Nenhum resultado pôde ser gerado. Tente ampliar o período ou o limite de nuvens.")
     st.stop()
 
-df = df_total[~df_total["Prioridade"].str.contains("BAIXA")] if apenas_prioridade else df_total
+# MÉDIA marcada depois da análise: confirma agora, sem refazer a triagem
+pendentes_media = bairros_para_confirmar(res, True) if confirmar_media else []
+if pendentes_media:
+    barra_c = st.progress(0, text="Confirmando bairros MÉDIA com CBERS-4A...")
+    for b in pendentes_media:
+        confirmar_bairro(res, b, barra_c)
+    barra_c.empty()
+
+for bairro, falhas in res["erros_confirmacao"].items():
+    st.warning(
+        f"Confirmação incompleta em **{bairro}**: " + "; ".join(falhas)
+        + ". Provável indisponibilidade temporária do INPE ou do Planetary Computer; "
+        "use o botão do bairro para tentar de novo."
+    )
+
+df_total = aplicar_confirmacao(res)
+df = df_total[df_total["_prioridade_final"] != "BAIXA"] if apenas_prioridade else df_total
+COLUNAS_INTERNAS = ["_lat", "_lon", "_prioridade_triagem", "_prioridade_final", "_ordem"]
 
 # -----------------------------------------------------------------------------
 # Métricas e Prioridades
@@ -330,8 +461,8 @@ df = df_total[~df_total["Prioridade"].str.contains("BAIXA")] if apenas_prioridad
 st.markdown(f"**Período analisado:** {res['periodo']}")
 col1, col2, col3, col4 = st.columns(4)
 col1.metric("Bairros Analisados", len(df_total))
-col2.metric("Prioridade ALTA (Crítica)", int(df_total["Prioridade"].str.contains("ALTA").sum()))
-col3.metric("Prioridade MÉDIA", int(df_total["Prioridade"].str.contains("MÉDIA").sum()))
+col2.metric("Prioridade ALTA (Crítica)", int((df_total["_prioridade_final"] == "ALTA (Crítica)").sum()))
+col3.metric("Prioridade MÉDIA", int((df_total["_prioridade_final"] == "MÉDIA").sum()))
 col4.metric("Maior Área Alterada", f"{df_total['Área Alterada (ha)'].max():.2f} ha")
 st.caption(
     f"Critério: 🔴 ALTA = área alterada ≥ {ao.AREA_ALTA_HA:g} ha no recorte (~1,7 km²) ou alguma "
@@ -339,6 +470,13 @@ st.caption(
     f"{fmt_int(ao.AREA_MINIMA_M2)} m²; 🟢 BAIXA = sem indício. Só contam alterações que persistem "
     "em todas as imagens mais recentes e terminam como solo exposto ou cobertura nova, fora de "
     "nuvens, sombras e névoa."
+)
+st.caption(
+    "Confirmação: as maiores manchas de cada bairro ALTA (e MÉDIA, sob demanda) são comparadas com o "
+    "CBERS-4A (INPE, 2 m) e com a mesma época de 1 e 2 anos antes no Sentinel-2. ✅ confirmado mantém a "
+    "prioridade; ❌ não confirmado (efeito sazonal, mudança temporária ou CBERS sem mudança em duas "
+    "imagens) rebaixa um nível quando vale para todas as manchas do bairro; ⏳ pendente e ⚠️ "
+    "inconclusivo não mudam a prioridade."
 )
 
 if df.empty:
@@ -351,10 +489,11 @@ if df.empty:
 st.subheader("🗺️ Mapa de Prioridades para Fiscalização")
 mapa = folium.Map(location=[-20.4697, -54.6201], zoom_start=12)
 for _, row in df.iterrows():
-    cor_pino = "red" if "ALTA" in row["Prioridade"] else ("orange" if "MÉDIA" in row["Prioridade"] else "green")
+    cor_pino = {"ALTA (Crítica)": "red", "MÉDIA": "orange"}.get(row["_prioridade_final"], "green")
     folium.Marker(
         location=[row["_lat"], row["_lon"]],
-        popup=f"<b>{row['Bairro']}</b><br>{row['Prioridade']} — {row['Área Alterada (ha)']} ha<br>{row['Endereço Aproximado']}",
+        popup=(f"<b>{row['Bairro']}</b><br>{row['Prioridade']} — {row['Área Alterada (ha)']} ha<br>"
+               f"CBERS-4A: {row['Confirmação CBERS-4A']}<br>{row['Endereço Aproximado']}"),
         tooltip=f"{row['Bairro']} — {row['Área Alterada (ha)']} ha",
         icon=folium.Icon(color=cor_pino, icon="warning-sign"),
     ).add_to(mapa)
@@ -365,11 +504,15 @@ st_folium(mapa, height=420, use_container_width=True, returned_objects=[], key="
 # Tabela Resumo + Exportação de Relatório
 # -----------------------------------------------------------------------------
 st.subheader("📋 Relatório Tabular de Indícios de Obra")
-df_exibicao = df.drop(columns=["_lat", "_lon"])
+df_exibicao = df.drop(columns=COLUNAS_INTERNAS)
 st.dataframe(df_exibicao, width="stretch", hide_index=True)
+df_manchas = tabela_manchas(res)
+if not df_manchas.empty:
+    st.markdown("**Manchas verificadas com o CBERS-4A**")
+    st.dataframe(df_manchas, width="stretch", hide_index=True)
 
 carimbo = res["gerado_em"].strftime("%Y%m%d")
-c_csv, c_html = st.columns(2)
+c_csv, c_man, c_html = st.columns(3)
 c_csv.download_button(
     "⬇️ Baixar Relatório (CSV)",
     data=df_exibicao.to_csv(index=False).encode("utf-8-sig"),
@@ -378,9 +521,18 @@ c_csv.download_button(
     width="stretch",
     on_click="ignore",
 )
+c_man.download_button(
+    "⬇️ Baixar Manchas (CSV)",
+    data=df_manchas.to_csv(index=False).encode("utf-8-sig"),
+    file_name=f"manchas_obras_cg_{carimbo}.csv",
+    mime="text/csv",
+    width="stretch",
+    on_click="ignore",
+    disabled=df_manchas.empty,
+)
 c_html.download_button(
     "⬇️ Baixar Relatório Visual (HTML/PDF)",
-    data=gerar_relatorio_html(df_exibicao),
+    data=gerar_relatorio_html(df_exibicao, df_manchas),
     file_name=f"relatorio_obras_cg_{carimbo}.html",
     mime="text/html",
     width="stretch",
@@ -395,7 +547,7 @@ for _, row in df.iterrows():
     bairro = row["Bairro"]
     with st.expander(
         f"{row['Prioridade']} — {bairro} | Área alterada: {row['Área Alterada (ha)']} ha",
-        expanded=("ALTA" in row["Prioridade"]),
+        expanded=("ALTA" in row["Prioridade"] or st.session_state.get("bairro_aberto") == bairro),
     ):
         st.markdown(
             f"**Endereço aproximado:** {row['Endereço Aproximado']}  \n"
@@ -405,3 +557,35 @@ for _, row in df.iterrows():
             f"**Análise automática:** {row['Indícios de Obra']}"
         )
         st.image(res["figuras"][bairro], width="stretch")
+
+        if row["_prioridade_triagem"] == "BAIXA":
+            continue
+        st.markdown("#### 🛰️ Confirmação CBERS-4A")
+        confs = res["confirmacoes"].get(bairro)
+        if confs is None:
+            n = len(res["manchas"].get(bairro, []))
+            st.caption(f"{n} mancha(s); serão verificadas as {min(n, cf.MAX_MANCHAS_CONFIRMAR)} maiores "
+                       "(cerca de 30 s cada na primeira vez).")
+            if st.button("🛰️ Confirmar com CBERS-4A", key=f"confirmar_{bairro}"):
+                st.session_state["bairro_aberto"] = bairro   # o rótulo pode mudar: reabre o mesmo bairro
+                with st.spinner(f"Confirmando {bairro}..."):
+                    confirmar_bairro(res, bairro)
+                st.rerun()
+            continue
+        if bairro in res["erros_confirmacao"] and st.button("🔁 Tentar de novo", key=f"repetir_{bairro}"):
+            res["confirmacoes"].pop(bairro, None)
+            res["erros_confirmacao"].pop(bairro, None)
+            st.session_state["bairro_aberto"] = bairro
+            with st.spinner(f"Confirmando {bairro}..."):
+                confirmar_bairro(res, bairro)
+            st.rerun()
+        for c in confs:
+            ln = c["linha"]
+            st.markdown(
+                f"**{c['rotulo']}** — {fmt_int(c['area_m2'])} m² — {c['icone']} **{c['status']}**: {c['motivo']}  \n"
+                + f"Mudança no Sentinel-2: {c['s2'][0]:%d/%m/%Y} → {c['s2'][1]:%d/%m/%Y} · "
+                f"CBERS antes: {ln['Data antes (CBERS)'] or '—'} · depois: {ln['Data depois (CBERS)'] or '—'} · "
+                f"janela: {ln['Janela (meses)']} meses"
+                + (f" · dúvidas: {ln['Dúvida']}" if ln["Dúvida"] else "")
+            )
+            st.image(c["png"], width="stretch")

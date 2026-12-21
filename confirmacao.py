@@ -976,3 +976,79 @@ def figura_confirmacao(conf: Confirmacao, mancha: Mancha):
     fig.text(0.5, 0.02, rodape, ha="center", fontsize=8.5, color="#333", wrap=True)
     fig.tight_layout(rect=(0, 0.05, 1, 0.93))
     return fig
+
+
+# ------------------------------------------------------- integração no app --
+MAX_MANCHAS_CONFIRMAR = 3        # por bairro: as maiores; o resto fica "não verificado"
+NOME_STATUS = {"CONFIRMADO": "confirmada", "NÃO CONFIRMADO": "não confirmada",
+               "INCONCLUSIVO": "inconclusiva", "PENDENTE": "pendente"}
+
+
+def mancha_da_triagem(d: dict, rotulo: str = "") -> Mancha:
+    """Dicionário de analise_obras.extrair_manchas -> Mancha."""
+    return Mancha(tuple(d["bbox"]), d["area_m2"], d["ultima_antes"], d["primeira_depois"],
+                  d.get("ndvi_antes"), d.get("ndvi_depois"), rotulo, d.get("geometria"))
+
+
+def chave_mancha(d: dict) -> tuple:
+    """Chave estável (para cache) de uma mancha da triagem."""
+    g = d.get("geometria")
+    return (tuple(round(x, 6) for x in d["bbox"]), round(d["area_m2"]), d["ultima_antes"],
+            d["primeira_depois"], g.wkt if g is not None else "")
+
+
+def figura_png(conf: Confirmacao, mancha: Mancha, dpi: int = 90) -> bytes:
+    import io
+    import matplotlib.pyplot as plt
+    fig = figura_confirmacao(conf, mancha)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi, bbox_inches="tight")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def confirmar_para_relatorio(d: dict, rotulo: str, fim: date, hoje: date, **kw) -> dict:
+    """
+    Confirma uma mancha da triagem e devolve só o que a tela e o relatório usam (sem arrays):
+    status, ícone, motivo, colunas do relatório, centro (lat, lon) e o painel em PNG.
+    `kw` vai para `confirmar` (cache_dir, ou leitores falsos nos testes).
+    """
+    m = mancha_da_triagem(d, rotulo)
+    conf = confirmar(m, fim, hoje, **kw)
+    lon_min, lat_min, lon_max, lat_max = m.bbox
+    return {
+        "rotulo": rotulo,
+        "status": conf.status,
+        "icone": conf.icone,
+        "motivo": conf.motivo,
+        "area_m2": round(m.area_m2),
+        "centro": ((lat_min + lat_max) / 2, (lon_min + lon_max) / 2),
+        "s2": (m.ultima_antes, m.primeira_depois),
+        "linha": conf.linha_relatorio(),
+        "png": figura_png(conf, m),
+    }
+
+
+def resumo_bairro(prioridade: str, status: list[str], n_manchas: int) -> dict:
+    """
+    Prioridade final do bairro a partir das manchas verificadas:
+    - alguma CONFIRMADO: mantém e anota "confirmado pelo CBERS-4A";
+    - todas as manchas do bairro verificadas e NÃO CONFIRMADO: cai um nível;
+    - nos outros casos (pendente, inconclusiva, mancha não verificada): mantém.
+    """
+    if prioridade not in ORDEM_PRIORIDADE:
+        raise ValueError(f"prioridade desconhecida: {prioridade}")
+    contagem = {s: status.count(s) for s in STATUS_ICONE if s in status}
+    texto = ", ".join(f"{STATUS_ICONE[s]} {n} {NOME_STATUS[s]}" for s, n in contagem.items())
+    nao_verif = n_manchas - len(status)
+    if nao_verif > 0 and status:
+        texto += f" · {nao_verif} não verificada(s)"
+    if not status:
+        texto = "não verificado"
+    if "CONFIRMADO" in status:
+        nova, icone, anot = prioridade_final(prioridade, "CONFIRMADO")
+    elif status and nao_verif == 0 and all(s == "NÃO CONFIRMADO" for s in status):
+        nova, icone, anot = prioridade_final(prioridade, "NÃO CONFIRMADO")
+    else:
+        nova, icone, anot = prioridade, ICONE_PRIORIDADE[prioridade], ""
+    return {"prioridade": nova, "icone": icone, "anotacao": anot, "resumo": texto}
