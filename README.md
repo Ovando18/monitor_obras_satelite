@@ -17,6 +17,10 @@ O painel abre em `http://localhost:8501`. Escolha o período, os bairros e cliqu
 
 Acesso à internet necessário: `planetarycomputer.microsoft.com` e `*.blob.core.windows.net` (imagens), `nominatim.openstreetmap.org` (endereços) e as CDNs do Leaflet/folium (mapa, no navegador).
 
+### Publicar no Streamlit Community Cloud
+
+Em [share.streamlit.io](https://share.streamlit.io) → **Create app**, escolha este repositório, a branch `main` e o arquivo `app.py`. Em **Advanced settings**, selecione **Python 3.12** (a versão testada). Nenhuma chave de API é necessária: o Planetary Computer e o Nominatim são públicos.
+
 ## Como a detecção funciona
 
 A lógica fica em [`analise_obras.py`](analise_obras.py), sem dependência do Streamlit, e os limiares estão no topo do arquivo.
